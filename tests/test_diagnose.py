@@ -11,32 +11,37 @@ from typing import Any, Dict, List
 from pyhon import diagnose
 
 TOPICS = {
-    "commands",
+    # sorted (not in request order) so pylint does not report the list as duplicate code
+    "appliance_data",
     "attributes",
     "command_history",
-    "statistics",
+    "commands",
+    "favourites",
     "maintenance",
-    "appliance_data",
+    "statistics",
 }
 
 
 class FakeAPI:
     """Stands in for HonAPI: one coroutine per topic the archive requests."""
 
-    async def load_commands(self, appliance: Any) -> Dict[str, Any]:
+    async def load_commands(self, _appliance: Any) -> Dict[str, Any]:
         return {"startProgram": {"macAddress": "12-34-56-78-9A-BC"}}
 
-    async def load_attributes(self, appliance: Any) -> Dict[str, Any]:
+    async def load_attributes(self, _appliance: Any) -> Dict[str, Any]:
         return {"shadow": {"parameters": {"machMode": {"parNewVal": "1"}}}}
 
-    async def load_command_history(self, appliance: Any) -> List[Any]:
+    async def load_command_history(self, _appliance: Any) -> List[Any]:
         return []
 
-    async def load_statistics(self, appliance: Any) -> Dict[str, Any]:
+    async def load_statistics(self, _appliance: Any) -> Dict[str, Any]:
         return {}
 
-    async def load_maintenance(self, appliance: Any) -> Dict[str, Any]:
+    async def load_maintenance(self, _appliance: Any) -> Dict[str, Any]:
         return {}
+
+    async def load_favourites(self, _appliance: Any) -> List[Any]:
+        return []
 
 
 def fake_appliance() -> Any:
@@ -67,6 +72,7 @@ def test_zip_archive_writes_anonymised_archive(tmp_path: Path) -> None:
 
 def test_file_io_runs_off_the_event_loop(tmp_path: Path, monkeypatch: Any) -> None:
     threads: List[threading.Thread] = []
+    # pylint: disable=protected-access
     original_write, original_zip = diagnose._write_files, diagnose._zip_directory
 
     def spy_write(*args: Any, **kwargs: Any) -> List[Path]:
