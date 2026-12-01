@@ -13,7 +13,7 @@ from pyhon.commands import HonCommand
 from pyhon.parameter.base import HonParameter
 from pyhon.parameter.enum import HonParameterEnum
 from pyhon.parameter.range import HonParameterRange
-from pyhon.troubleshooting import HonError, decode_errors
+from pyhon.troubleshooting import HonError, decode_errors, troubleshooting_entries
 from pyhon.typedefs import Parameter
 
 if TYPE_CHECKING:
@@ -46,7 +46,6 @@ class HonAppliance:
         self._commands: Dict[str, HonCommand] = {}
         self._statistics: Dict[str, Any] = {}
         self._attributes: Dict[str, Any] = {}
-        self._troubleshooting: List[Dict[str, Any]] = []
         self._zone: int = zone
         self._additional_data: Dict[str, Any] = {}
         self._last_update: Optional[datetime] = None
@@ -246,17 +245,16 @@ class HonAppliance:
         self._statistics = await self.api.load_statistics(self)
         self._statistics |= await self.api.load_maintenance(self)
 
-    async def load_troubleshooting(self) -> None:
-        """Load the error code definitions used by :attr:`errors`."""
-        brand = str(self.info.get("brand", ""))
-        self._troubleshooting = await self.api.load_troubleshooting(
-            self.appliance_type, brand
-        )
-
     @property
     def troubleshooting(self) -> List[Dict[str, Any]]:
-        """Raw troubleshooting entries of the cloud (see load_troubleshooting)."""
-        return self._troubleshooting
+        """Troubleshooting entries for this appliance type and brand.
+
+        They come from the list bundled with pyhon (``troubleshooting.json``),
+        so no request to the hOn cloud is made.
+        """
+        return troubleshooting_entries(
+            self.appliance_type, str(self.info.get("brand", ""))
+        )
 
     @property
     def errors(self) -> List[HonError]:
@@ -268,7 +266,7 @@ class HonAppliance:
         """
         raw = self._attributes.get("parameters", {}).get("errors")
         value = raw.value if isinstance(raw, HonAttribute) else raw
-        return decode_errors(value, self._troubleshooting)
+        return decode_errors(value, self.troubleshooting)
 
     @property
     def error_codes(self) -> List[str]:

@@ -36,7 +36,6 @@ class HonAPI:
         self._hon_handler: Optional[HonConnectionHandler] = None
         self._hon_anonymous_handler: Optional[HonAnonymousConnectionHandler] = None
         self._session: Optional[ClientSession] = session
-        self._troubleshooting: Dict[str, List[Dict[str, Any]]] = {}
 
     async def __aenter__(self) -> Self:
         return await self.create()
@@ -205,11 +204,10 @@ class HonAPI:
         Each entry maps an ``errorCode`` (hex value with one bit set, or a plain
         code on Candy platforms) to a translation key ``title`` and ``steps``.
         The endpoint needs ``applianceType``; ``brand`` adds the brand specific
-        entries. The result is cached per appliance type and brand.
+        entries. pyhon does not call this at runtime: the lists are bundled in
+        ``pyhon/troubleshooting.json``, which ``scripts/update_troubleshooting.py``
+        regenerates with this request.
         """
-        cache_key = f"{appliance_type}#{brand}".lower()
-        if cache_key in self._troubleshooting:
-            return self._troubleshooting[cache_key]
         params: Dict[str, str] = {"applianceType": appliance_type}
         if brand:
             params["brand"] = brand.lower()
@@ -218,7 +216,6 @@ class HonAPI:
             result: Dict[str, Any] = await response.json()
         payload = result.get("payload", []) if isinstance(result, dict) else []
         entries: List[Dict[str, Any]] = payload if isinstance(payload, list) else []
-        self._troubleshooting[cache_key] = entries
         return entries
 
     async def load_aws_token(self) -> str:
@@ -360,11 +357,6 @@ class TestAPI(HonAPI):
 
     async def load_maintenance(self, appliance: HonAppliance) -> Dict[str, Any]:
         return self._load_json(appliance, "maintenance")
-
-    async def load_troubleshooting(
-        self, appliance_type: str, brand: str = ""
-    ) -> List[Dict[str, Any]]:
-        return []
 
     async def send_command(
         self,

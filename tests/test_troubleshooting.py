@@ -1,11 +1,23 @@
-"""Tests for pyhon.troubleshooting (pure functions, no network)."""
+"""Tests for pyhon.troubleshooting (no network: the lists are bundled with pyhon)."""
 
+import asyncio
+import json
+from importlib import resources
+from pathlib import Path
+
+import pytest
+
+from pyhon import troubleshooting
+from pyhon.appliance import HonAppliance
+from pyhon.connection.api import TestAPI as FakeAPI
 from pyhon.troubleshooting import (
     HonError,
     code_from_title,
+    compact_entries,
     decode_errors,
     error_bits,
     translate,
+    troubleshooting_entries,
 )
 
 # Excerpt of GET /config/v1/troubleshooting/list?applianceType=WM&brand=haier
@@ -91,3 +103,70 @@ def test_translate_nested_keys() -> None:
     assert translate(translations, key) == "E4 - Water inlet error"
     assert translate(translations, "TROUBLESHOOTING:HAIER:WM.959.E5:TITLE") == ""
     assert translate({}, key) == ""
+
+
+def test_compact_entries_keep_what_decoding_reads() -> None:
+    raw = [
+        {**ENTRIES[0], "image": "e4.png", "id": 7},
+        {"errorCode": ""},
+        "x",
+        ENTRIES[0],
+    ]
+    compact = compact_entries(raw)
+    assert compact == [
+        {
+            "errorCode": "8000000000000",
+            "title": "TROUBLESHOOTING:HAIER:WM.959.E4:TITLE",
+            "steps": [
+                {"title": "TROUBLESHOOTING:HAIER:WM.959.E4:STEP_01:DESCRIPTION"},
+                {"title": "TROUBLESHOOTING:HAIER:WM.959.E4:STEP_02:DESCRIPTION"},
+            ],
+        }
+    ]
+    assert [error.code for error in decode_errors("8000000000000", compact)] == ["E4"]
+    assert [entry["errorCode"] for entry in compact_entries(ENTRIES)] == [
+        "03",
+        "100000000000",
+        "400000000000000",
+        "8000000000000",
+    ]
+
+
+def test_bundled_file_is_in_compact_form() -> None:
+    text = (
+        resources.files("pyhon").joinpath(troubleshooting.DATA_FILE).read_text("utf-8")
+    )
+    data = json.loads(text)
+    assert isinstance(data, dict)
+    for appliance_type, lists in data.items():
+        if appliance_type.startswith("_"):
+            continue
+        assert appliance_type == appliance_type.upper()
+        for brand, entries in lists.items():
+            assert brand == brand.lower()
+            assert entries == compact_entries(entries)
+
+
+def test_entries_by_type_and_brand(monkeypatch: pytest.MonkeyPatch) -> None:
+    bundled = {"WM": {"haier": ENTRIES[:3], "": ENTRIES[3:]}}
+    monkeypatch.setattr(troubleshooting, "_BUNDLED", bundled)
+    assert troubleshooting_entries("wm", "Haier") == ENTRIES[:3]
+    assert troubleshooting_entries("WM", "hoover") == ENTRIES[3:]
+    assert not troubleshooting_entries("TD", "haier")
+
+
+def test_appliance_errors_use_the_bundled_list(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(troubleshooting, "_BUNDLED", {"WM": {"haier": ENTRIES}})
+    data = tmp_path / "wm_1"
+    data.mkdir()
+    errors = {"errors": {"parNewVal": "8100000000000"}}
+    (data / "attributes.json").write_text(
+        json.dumps({"shadow": {"parameters": errors}})
+    )
+    info = {"applianceTypeName": "WM", "applianceModelId": 1, "brand": "haier"}
+    appliance = HonAppliance(FakeAPI(tmp_path), info)
+    asyncio.run(appliance.load_attributes())
+    assert appliance.error_codes == ["E2", "E4"]
+    assert appliance.troubleshooting == ENTRIES
