@@ -86,7 +86,7 @@ async with Hon(USER, PASSWORD) as hon:
 
 ## Error codes
 The cloud reports appliance errors in the attribute `errors` as a hex bit field
-(`8000000000000` = bit 51, `00` = no error). The hOn app resolves it through the
+(`8000000000000` = bit 51, a zero value such as `00` = no error). The hOn app resolves it through the
 troubleshooting list (`GET /config/v1/troubleshooting/list`). pyhon bundles these
 lists per appliance type and brand in `pyhon/troubleshooting.json`, so decoding needs
 no request. `appliance.errors` returns the decoded entries, each with the display
@@ -105,6 +105,8 @@ When hOn adds error codes, regenerate the bundled lists from the repository root
 ```commandline
 python -m scripts.update_troubleshooting
 ```
+The script lists every `errorCode` that stands for different display codes in one list
+(the first entry is kept) and every request that failed; check both before committing.
 
 ## Translation
 To get the translation of some keys like programs, you can use the translation command to see all of hOn's available translations

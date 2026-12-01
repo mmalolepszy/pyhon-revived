@@ -10,6 +10,11 @@ Without the environment variables it asks for the login. It requests
 ``GET /config/v1/troubleshooting/list`` once per appliance type, without brand
 and for every brand, and keeps only the fields pyhon reads. The lists hold no
 account data; review the diff before committing the file.
+
+It also prints every ``errorCode`` that stands for different display codes in
+one list (the file keeps the first entry, e.g. when two series use the same
+bit for different codes) and every request that failed (the other lists are
+still written, the exit code is 1). Check both before committing.
 """
 
 import argparse
@@ -17,13 +22,16 @@ import asyncio
 import getpass
 import json
 import os
+import sys
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 from pyhon import HonAPI
-from pyhon.troubleshooting import DATA_FILE, compact_entries
+from pyhon.troubleshooting import DATA_FILE, compact_entries, conflicting_codes
 
-TYPES = ["DW", "OV", "REF", "TD", "WC", "WD", "WH", "WM"]
+# The types pyhon has appliance modules for, plus the ones hon-revived shows an
+# errors sensor for; a type the cloud has no list for is just left out.
+TYPES = ["AC", "AP", "DW", "FRE", "HO", "IH", "OV", "REF", "TD", "WC", "WD", "WH", "WM"]
 BRANDS = ["haier", "candy", "hoover"]
 TARGET = Path(__file__).resolve().parent.parent / "pyhon" / DATA_FILE
 META = {
@@ -34,21 +42,56 @@ META = {
 }
 
 
+Conflicts = Dict[str, Dict[str, List[str]]]
+
+
 async def download(
     email: str, password: str, types: List[str], brands: List[str]
-) -> Dict[str, Any]:
-    """Request the lists and return the content of the data file."""
+) -> Tuple[Dict[str, Any], Conflicts, List[str]]:
+    """Request the lists; return the file content, the conflicts and failures.
+
+    A conflict is an ``errorCode`` that stands for different display codes in
+    one list; the file keeps the first entry, so these cases are listed for a
+    manual check. A request that fails is reported and skipped.
+    """
     data: Dict[str, Any] = {"_meta": META}
+    conflicts: Conflicts = {}
+    failed: List[str] = []
     async with HonAPI(email, password) as api:
         for appliance_type in types:
             lists: Dict[str, List[Dict[str, Any]]] = {}
             for brand in ["", *brands]:
-                entries = await api.load_troubleshooting(appliance_type, brand)
+                name = f"{appliance_type.upper()}/{brand.lower() or '-'}"
+                try:
+                    entries = await api.load_troubleshooting(appliance_type, brand)
+                except Exception as error:  # pylint: disable=broad-exception-caught
+                    failed.append(f"{name}: {error!r}")
+                    continue
+                if found := conflicting_codes(entries):
+                    conflicts[name] = found
                 if compact := compact_entries(entries):
                     lists[brand.lower()] = compact
             if lists:
                 data[appliance_type.upper()] = lists
-    return data
+    return data, conflicts, failed
+
+
+def report(conflicts: Conflicts) -> List[str]:
+    """One line per conflict: ``WM/haier <errorCode>: kept E4 (...); also F4 (...)``.
+
+    A brand list contains the general entries of its type as well, so a
+    conflict that the list without brand already shows is not repeated.
+    """
+    lines: List[str] = []
+    for name, found in conflicts.items():
+        appliance_type, _, brand = name.partition("/")
+        general = conflicts.get(f"{appliance_type}/-", {}) if brand != "-" else {}
+        for key, codes in found.items():
+            if general.get(key) != codes:
+                lines.append(
+                    f"{name} {key}: kept {codes[0]}; also {', '.join(codes[1:])}"
+                )
+    return lines
 
 
 def write(data: Dict[str, Any], target: Path) -> int:
@@ -71,9 +114,22 @@ def main() -> None:
     args = parser.parse_args()
     email = os.environ.get("HON_EMAIL") or input("hOn e-mail: ")
     password = os.environ.get("HON_PASSWORD") or getpass.getpass("hOn password: ")
-    data = asyncio.run(download(email, password, args.types, args.brands))
+    data, conflicts, failed = asyncio.run(
+        download(email, password, args.types, args.brands)
+    )
     count = write(data, args.output)
     print(f"{args.output}: {count} entries for {len(data) - 1} appliance types")
+    lines = report(conflicts)
+    for line in lines:
+        print(f"conflict {line}", file=sys.stderr)
+    for line in failed:
+        print(f"failed {line}", file=sys.stderr)
+    print(
+        f"conflicts: {len(lines) or 'none'} (same errorCode, other display code;"
+        f" first entry kept), failed requests: {len(failed) or 'none'}"
+    )
+    if failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -22,7 +22,6 @@ from importlib import resources
 from typing import Any, Dict, Iterable, List, Optional
 
 DATA_FILE = "troubleshooting.json"
-_NO_ERROR = {"", "0", "00", "none", "null"}
 _TITLE_CODE = re.compile(r"\.([A-Za-z0-9_]+):TITLE$")
 _KEEP_FIELDS = ("errorCode", "userErrorCode", "platform", "title")
 
@@ -45,6 +44,20 @@ class HonError:
         return self.code
 
 
+def _is_no_error(value: str) -> bool:
+    """True for an empty value and for every hex value that is zero.
+
+    The cloud sends ``"00"``, but a longer run of zeros such as
+    ``"000000000000"`` means no error as well.
+    """
+    if not value:
+        return True
+    try:
+        return int(value, 16) == 0
+    except ValueError:
+        return False
+
+
 def code_from_title(title: str) -> str:
     """``TROUBLESHOOTING:HAIER:WM.959.E4:TITLE`` -> ``E4``."""
     if match := _TITLE_CODE.search(title or ""):
@@ -52,18 +65,30 @@ def code_from_title(title: str) -> str:
     return ""
 
 
+def _entry_key(entry: Dict[str, Any]) -> str:
+    """Normalised ``errorCode`` of a troubleshooting entry."""
+    return str(entry.get("errorCode", "")).strip().lower()
+
+
+def _display_code(entry: Dict[str, Any], fallback: str) -> str:
+    """Code shown on the display: ``userErrorCode``, else the title's last segment."""
+    title = str(entry.get("title", ""))
+    return str(entry.get("userErrorCode") or code_from_title(title) or fallback)
+
+
 def error_bits(raw: str) -> List[str]:
     """Split a hex bit field into the hex values of its set bits.
 
     ``"8100000000000"`` -> ``["100000000000", "8000000000000"]``;
-    values that are no hex number (or zero) give an empty list.
+    values that are no hex number, zero or negative give an empty list.
     """
     value = str(raw or "").strip().lower()
-    if value in _NO_ERROR:
-        return []
     try:
         number = int(value, 16)
     except ValueError:
+        return []
+    if number < 0:
+        # int() accepts a sign, and -1 >> 1 stays -1: the loop would never end
         return []
     bits: List[str] = []
     position = 0
@@ -78,7 +103,7 @@ def error_bits(raw: str) -> List[str]:
 def _index(entries: Iterable[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
     result: Dict[str, Dict[str, Any]] = {}
     for entry in entries:
-        key = str(entry.get("errorCode", "")).strip().lower()
+        key = _entry_key(entry)
         if key and key not in result:
             result[key] = entry
     return result
@@ -93,7 +118,7 @@ def _make_error(raw: str, entry: Optional[Dict[str, Any]]) -> HonError:
             code = raw
         return HonError(code=code, raw=raw)
     title = str(entry.get("title", ""))
-    code = str(entry.get("userErrorCode") or code_from_title(title) or raw)
+    code = _display_code(entry, raw)
     steps = [
         str(step.get("title", ""))
         for step in entry.get("steps", []) or []
@@ -110,7 +135,7 @@ def decode_errors(raw: Any, entries: Iterable[Dict[str, Any]]) -> List[HonError]
     on its own, so several simultaneous errors are all reported.
     """
     value = str(raw if raw is not None else "").strip().lower()
-    if value in _NO_ERROR:
+    if _is_no_error(value):
         return []
     index = _index(entries)
     if value in index:
@@ -135,7 +160,7 @@ def compact_entries(entries: Iterable[Any]) -> List[Dict[str, Any]]:
     for entry in entries:
         if not isinstance(entry, dict):
             continue
-        key = str(entry.get("errorCode", "")).strip().lower()
+        key = _entry_key(entry)
         if not key or key in result:
             continue
         compact = {
@@ -152,6 +177,32 @@ def compact_entries(entries: Iterable[Any]) -> List[Dict[str, Any]]:
             compact["steps"] = steps
         result[key] = compact
     return [result[key] for key in sorted(result)]
+
+
+def conflicting_codes(entries: Iterable[Any]) -> Dict[str, List[str]]:
+    """Error codes that stand for more than one display code in one list.
+
+    :func:`compact_entries` and :func:`decode_errors` keep the first entry of
+    an ``errorCode``. When the same code belongs to different display codes
+    (the title keys name the series, e.g. ``WM.959.E4``), only the first one
+    is used; ``scripts/update_troubleshooting.py`` lists these cases so they
+    can be checked. Returns ``{errorCode: ["E4 (title key)", ...]}``.
+    """
+    found: Dict[str, Dict[str, str]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        key = _entry_key(entry)
+        if not key:
+            continue
+        found.setdefault(key, {}).setdefault(
+            _display_code(entry, key), str(entry.get("title", ""))
+        )
+    return {
+        key: [f"{code} ({title})" for code, title in codes.items()]
+        for key, codes in sorted(found.items())
+        if len(codes) > 1
+    }
 
 
 def _load_bundled() -> Dict[str, Dict[str, List[Dict[str, Any]]]]:

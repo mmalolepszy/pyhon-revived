@@ -263,9 +263,13 @@ class HonAppliance:
         Empty when the appliance reports no error. Without troubleshooting
         data the codes fall back to ``bit<n>`` for every set bit, so the
         property can always be used to detect an error state.
+
+        The raw text of the attribute is decoded: ``HonAttribute.value`` goes
+        through ``str_to_float``, which reads a hex bit field such as ``"3e8"``
+        as the float ``300000000.0``.
         """
         raw = self._attributes.get("parameters", {}).get("errors")
-        value = raw.value if isinstance(raw, HonAttribute) else raw
+        value = str(raw) if isinstance(raw, HonAttribute) else raw
         return decode_errors(value, self.troubleshooting)
 
     @property

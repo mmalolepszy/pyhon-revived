@@ -14,6 +14,7 @@ from pyhon.troubleshooting import (
     HonError,
     code_from_title,
     compact_entries,
+    conflicting_codes,
     decode_errors,
     error_bits,
     translate,
@@ -49,7 +50,7 @@ ENTRIES = [
 
 
 def test_no_error_values() -> None:
-    for raw in ("", "0", "00", None, 0):
+    for raw in ("", "0", "00", "000000000000", None, 0):
         assert decode_errors(raw, ENTRIES) == []
 
 
@@ -81,12 +82,38 @@ def test_candy_platform_code_is_matched_as_a_whole() -> None:
 def test_garbage_is_returned_verbatim() -> None:
     errors = decode_errors("xyz", ENTRIES)
     assert errors == [HonError(code="xyz", raw="xyz")]
+    # no hex value, so not "no error" either (the cloud sends "00")
+    assert decode_errors("null", ENTRIES) == [HonError(code="null", raw="null")]
+    # int() accepts a sign; a negative value must not loop forever
+    assert decode_errors("-8", ENTRIES) == [HonError(code="-8", raw="-8")]
 
 
 def test_error_bits() -> None:
     assert error_bits("8100000000000") == ["100000000000", "8000000000000"]
     assert not error_bits("00")
     assert not error_bits("nope")
+    assert not error_bits("-1")
+
+
+def test_conflicting_codes() -> None:
+    entries = [
+        *ENTRIES,
+        {
+            "errorCode": "8000000000000",
+            "title": "TROUBLESHOOTING:HAIER:WM.1234.F4:TITLE",
+        },
+        {
+            "errorCode": "100000000000",
+            "title": "TROUBLESHOOTING:HAIER:WM.1234.E2:TITLE",
+        },
+    ]
+    assert conflicting_codes(entries) == {
+        "8000000000000": [
+            "E4 (TROUBLESHOOTING:HAIER:WM.959.E4:TITLE)",
+            "F4 (TROUBLESHOOTING:HAIER:WM.1234.F4:TITLE)",
+        ]
+    }
+    assert not conflicting_codes(ENTRIES)
 
 
 def test_code_from_title() -> None:
@@ -155,18 +182,42 @@ def test_entries_by_type_and_brand(monkeypatch: pytest.MonkeyPatch) -> None:
     assert not troubleshooting_entries("TD", "haier")
 
 
-def test_appliance_errors_use_the_bundled_list(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    monkeypatch.setattr(troubleshooting, "_BUNDLED", {"WM": {"haier": ENTRIES}})
+def _appliance_with_errors(tmp_path: Path, raw: str) -> HonAppliance:
     data = tmp_path / "wm_1"
     data.mkdir()
-    errors = {"errors": {"parNewVal": "8100000000000"}}
+    errors = {"errors": {"parNewVal": raw}}
     (data / "attributes.json").write_text(
         json.dumps({"shadow": {"parameters": errors}})
     )
     info = {"applianceTypeName": "WM", "applianceModelId": 1, "brand": "haier"}
     appliance = HonAppliance(FakeAPI(tmp_path), info)
     asyncio.run(appliance.load_attributes())
+    return appliance
+
+
+def test_appliance_errors_use_the_bundled_list(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(troubleshooting, "_BUNDLED", {"WM": {"haier": ENTRIES}})
+    appliance = _appliance_with_errors(tmp_path, "8100000000000")
     assert appliance.error_codes == ["E2", "E4"]
     assert appliance.troubleshooting == ENTRIES
+
+
+@pytest.mark.parametrize(
+    ("raw", "codes"),
+    [
+        ("3e8", ["bit3", "bit5", "bit6", "bit7", "bit8", "bit9"]),
+        ("8e00000", ["bit21", "bit22", "bit23", "bit27"]),
+    ],
+)
+def test_appliance_errors_decode_the_raw_text(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, raw: str, codes: list[str]
+) -> None:
+    """Hex values that look like floats are decoded from the raw text.
+
+    ``HonAttribute.value`` goes through ``str_to_float``, which reads ``"3e8"``
+    as ``300000000.0`` and ``"8e00000"`` as ``8.0``.
+    """
+    monkeypatch.setattr(troubleshooting, "_BUNDLED", {})
+    assert _appliance_with_errors(tmp_path, raw).error_codes == codes
