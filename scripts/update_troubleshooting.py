@@ -45,6 +45,29 @@ META = {
 Conflicts = Dict[str, Dict[str, List[str]]]
 
 
+async def _download_type(
+    api: HonAPI,
+    appliance_type: str,
+    brands: List[str],
+    conflicts: Conflicts,
+    failed: List[str],
+) -> Dict[str, List[Dict[str, Any]]]:
+    """The compact lists of one appliance type, without brand and per brand."""
+    lists: Dict[str, List[Dict[str, Any]]] = {}
+    for brand in ["", *brands]:
+        name = f"{appliance_type.upper()}/{brand.lower() or '-'}"
+        try:
+            entries = await api.load_troubleshooting(appliance_type, brand)
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            failed.append(f"{name}: {error!r}")
+            continue
+        if found := conflicting_codes(entries):
+            conflicts[name] = found
+        if compact := compact_entries(entries):
+            lists[brand.lower()] = compact
+    return lists
+
+
 async def download(
     email: str, password: str, types: List[str], brands: List[str]
 ) -> Tuple[Dict[str, Any], Conflicts, List[str]]:
@@ -59,19 +82,9 @@ async def download(
     failed: List[str] = []
     async with HonAPI(email, password) as api:
         for appliance_type in types:
-            lists: Dict[str, List[Dict[str, Any]]] = {}
-            for brand in ["", *brands]:
-                name = f"{appliance_type.upper()}/{brand.lower() or '-'}"
-                try:
-                    entries = await api.load_troubleshooting(appliance_type, brand)
-                except Exception as error:  # pylint: disable=broad-exception-caught
-                    failed.append(f"{name}: {error!r}")
-                    continue
-                if found := conflicting_codes(entries):
-                    conflicts[name] = found
-                if compact := compact_entries(entries):
-                    lists[brand.lower()] = compact
-            if lists:
+            if lists := await _download_type(
+                api, appliance_type, brands, conflicts, failed
+            ):
                 data[appliance_type.upper()] = lists
     return data, conflicts, failed
 
