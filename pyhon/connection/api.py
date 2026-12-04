@@ -196,6 +196,28 @@ class HonAPI:
             maintenance: Dict[str, Any] = (await response.json()).get("payload", {})
         return maintenance
 
+    async def load_troubleshooting(
+        self, appliance_type: str, brand: str = ""
+    ) -> List[Dict[str, Any]]:
+        """Error code definitions the hOn app uses for its troubleshooting pages.
+
+        Each entry maps an ``errorCode`` (hex value with one bit set, or a plain
+        code on Candy platforms) to a translation key ``title`` and ``steps``.
+        The endpoint needs ``applianceType``; ``brand`` adds the brand specific
+        entries. pyhon does not call this at runtime: the lists are bundled in
+        ``pyhon/troubleshooting.json``, which ``scripts/update_troubleshooting.py``
+        regenerates with this request.
+        """
+        params: Dict[str, str] = {"applianceType": appliance_type}
+        if brand:
+            params["brand"] = brand.lower()
+        url: str = f"{const.API_URL}/config/v1/troubleshooting/list"
+        async with self._hon.get(url, params=params) as response:
+            result: Dict[str, Any] = await response.json()
+        payload = result.get("payload", []) if isinstance(result, dict) else []
+        entries: List[Dict[str, Any]] = payload if isinstance(payload, list) else []
+        return entries
+
     async def load_aws_token(self) -> str:
         url: str = f"{const.API_URL}/auth/v1/introspection"
         async with self._hon.get(url) as response:

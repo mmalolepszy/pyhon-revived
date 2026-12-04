@@ -1,1 +1,2 @@
 include pyhon/py.typed
+include pyhon/troubleshooting.json

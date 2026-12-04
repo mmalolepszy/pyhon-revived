@@ -84,6 +84,30 @@ async with Hon(USER, PASSWORD) as hon:
             setting.value = setting.min + setting.step
 ```
 
+## Error codes
+The cloud reports appliance errors in the attribute `errors` as a hex bit field
+(`8000000000000` = bit 51, a zero value such as `00` = no error). The hOn app resolves it through the
+troubleshooting list (`GET /config/v1/troubleshooting/list`). pyhon bundles these
+lists per appliance type and brand in `pyhon/troubleshooting.json`, so decoding needs
+no request. `appliance.errors` returns the decoded entries, each with the display
+code, the raw bit and the translation keys of title and steps:
+```python
+for error in appliance.errors:
+    print(error.code, error.title_key, error.steps)
+# E4 TROUBLESHOOTING:HAIER:WM.959.E4:TITLE ['TROUBLESHOOTING:HAIER:WM.959.E4:STEP_01:DESCRIPTION', ...]
+```
+`appliance.error_codes` gives just the codes (`["E4"]`). Several set bits are reported
+as several errors; bits without an entry fall back to `bit<n>`. Titles and steps
+can be translated with `pyhon.troubleshooting.translate(await hon.api.translation_keys("de"), key)`.
+
+When hOn adds error codes, regenerate the bundled lists from the repository root
+(the login is read from `HON_EMAIL`/`HON_PASSWORD` or asked for):
+```commandline
+python -m scripts.update_troubleshooting
+```
+The script lists every `errorCode` that stands for different display codes in one list
+(the first entry is kept) and every request that failed; check both before committing.
+
 ## Translation
 To get the translation of some keys like programs, you can use the translation command to see all of hOn's available translations
 ```commandline

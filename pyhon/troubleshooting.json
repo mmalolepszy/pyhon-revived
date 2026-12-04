@@ -1,0 +1,7 @@
+{
+    "_meta": {
+        "source": "GET /config/v1/troubleshooting/list",
+        "generator": "scripts/update_troubleshooting.py",
+        "note": "Generated file, do not edit by hand. Keys: appliance type, then brand (\"\" = without brand)."
+    }
+}

@@ -13,6 +13,7 @@ from pyhon.commands import HonCommand
 from pyhon.parameter.base import HonParameter
 from pyhon.parameter.enum import HonParameterEnum
 from pyhon.parameter.range import HonParameterRange
+from pyhon.troubleshooting import HonError, decode_errors, troubleshooting_entries
 from pyhon.typedefs import Parameter
 
 if TYPE_CHECKING:
@@ -243,6 +244,38 @@ class HonAppliance:
     async def load_statistics(self) -> None:
         self._statistics = await self.api.load_statistics(self)
         self._statistics |= await self.api.load_maintenance(self)
+
+    @property
+    def troubleshooting(self) -> List[Dict[str, Any]]:
+        """Troubleshooting entries for this appliance type and brand.
+
+        They come from the list bundled with pyhon (``troubleshooting.json``),
+        so no request to the hOn cloud is made.
+        """
+        return troubleshooting_entries(
+            self.appliance_type, str(self.info.get("brand", ""))
+        )
+
+    @property
+    def errors(self) -> List[HonError]:
+        """Active errors decoded from the ``errors`` attribute.
+
+        Empty when the appliance reports no error. Without troubleshooting
+        data the codes fall back to ``bit<n>`` for every set bit, so the
+        property can always be used to detect an error state.
+
+        The raw text of the attribute is decoded: ``HonAttribute.value`` goes
+        through ``str_to_float``, which reads a hex bit field such as ``"3e8"``
+        as the float ``300000000.0``.
+        """
+        raw = self._attributes.get("parameters", {}).get("errors")
+        value = str(raw) if isinstance(raw, HonAttribute) else raw
+        return decode_errors(value, self.troubleshooting)
+
+    @property
+    def error_codes(self) -> List[str]:
+        """Display codes of the active errors, e.g. ``["E4"]``."""
+        return [error.code for error in self.errors]
 
     async def update(self, force: bool = False) -> None:
         now = datetime.now()
