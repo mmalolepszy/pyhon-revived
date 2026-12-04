@@ -6,6 +6,7 @@ import pytest
 
 from pyhon.appliance import HonAppliance
 from pyhon.connection.api import TestAPI as FakeAPI
+from pyhon.connection import mqtt as mqtt_module
 from pyhon.connection.mqtt import MQTTClient
 
 TOPIC = "haier/things/aa-bb-cc-dd-ee-ff/event/appliancestatus/update"
@@ -88,3 +89,100 @@ async def test_unknown_topic_is_ignored(hon: FakeHon) -> None:
     handle(client, OTHER, {"parameters": [change]})
     assert [value(a, "tempSelZ2") for a in hon.appliances] == ["8", "8", "8"]
     assert hon.notified == 0
+
+
+class FakeFuture:  # pylint: disable=too-few-public-methods
+    def __init__(self, result: Any) -> None:
+        self._result = result
+
+    def result(self, _timeout: float) -> Any:
+        if isinstance(self._result, Exception):
+            raise self._result
+        return self._result
+
+
+class FakeAck:  # pylint: disable=too-few-public-methods
+    def __init__(self, codes: list[int]) -> None:
+        self.reason_codes = codes
+
+
+class FakeMqtt:
+    def __init__(self, sub_codes: list[int] | None = None) -> None:
+        self.calls: list[tuple[str, list[str]]] = []
+        self.sub_codes = [0] if sub_codes is None else sub_codes
+        self.unsubscribe_error: Exception | None = None
+
+    def subscribe(self, packet: Any) -> FakeFuture:
+        self.calls.append(("sub", [s.topic_filter for s in packet.subscriptions]))
+        return FakeFuture(FakeAck(self.sub_codes))
+
+    def unsubscribe(self, packet: Any) -> FakeFuture:
+        self.calls.append(("unsub", list(packet.topic_filters)))
+        return FakeFuture(self.unsubscribe_error or FakeAck([0]))
+
+
+def connected_client(hon: FakeHon, fake: FakeMqtt) -> MQTTClient:
+    # pylint: disable=protected-access
+    client = client_for(hon)
+    client._client = fake  # type: ignore[assignment]
+    client._subscribed = False
+    client._subscribed_at = 0.0
+    return client
+
+
+async def test_subscribe_once_per_topic_and_record_time(hon: FakeHon) -> None:
+    # pylint: disable=protected-access
+    fake = FakeMqtt()
+    client = connected_client(hon, fake)
+    client._subscribe_appliances()
+    assert fake.calls == [("sub", [TOPIC]), ("sub", [DISCONNECTED])]
+    assert client._subscribed
+    assert client._subscribed_at > 0
+    assert not client._resubscribe_due()
+
+
+async def test_refused_subscription_leaves_client_unsubscribed(hon: FakeHon) -> None:
+    # pylint: disable=protected-access
+    client = connected_client(hon, FakeMqtt(sub_codes=[0x87]))
+    client._subscribe_appliances()
+    assert not client._subscribed
+
+
+async def test_resubscribe_due_after_interval(
+    hon: FakeHon, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # pylint: disable=protected-access
+    client = connected_client(hon, FakeMqtt())
+    client._subscribe_appliances()
+    now = mqtt_module.time.monotonic()
+    monkeypatch.setattr(
+        mqtt_module.time,
+        "monotonic",
+        lambda: now + mqtt_module.RESUBSCRIBE_INTERVAL,
+    )
+    assert client._resubscribe_due()
+
+
+async def test_refresh_unsubscribes_then_subscribes_again(hon: FakeHon) -> None:
+    # pylint: disable=protected-access
+    fake = FakeMqtt()
+    client = connected_client(hon, fake)
+    client._subscribe_appliances()
+    fake.calls.clear()
+    client._refresh_subscriptions()
+    assert fake.calls == [
+        ("unsub", [TOPIC, DISCONNECTED]),
+        ("sub", [TOPIC]),
+        ("sub", [DISCONNECTED]),
+    ]
+    assert client._subscribed
+
+
+async def test_failed_unsubscribe_hands_back_to_watchdog(hon: FakeHon) -> None:
+    # pylint: disable=protected-access
+    fake = FakeMqtt()
+    client = connected_client(hon, fake)
+    client._subscribe_appliances()
+    fake.unsubscribe_error = RuntimeError("timeout")
+    client._refresh_subscriptions()
+    assert not client._subscribed

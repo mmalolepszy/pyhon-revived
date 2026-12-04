@@ -1,6 +1,7 @@
 import asyncio
 import json
 import secrets
+import time
 from typing import TYPE_CHECKING, Any, Dict
 
 from awscrt import mqtt5
@@ -14,8 +15,14 @@ if TYPE_CHECKING:
 
 _LOGGER = log.get_logger(__name__)
 
+# The hOn cloud forwards appliance messages for only a few minutes (4-6 min
+# measured) after a SUBSCRIBE, then stops, although the connection stays up and
+# the subscription was granted. Renewing the subscriptions well inside that
+# window keeps the messages coming.
+RESUBSCRIBE_INTERVAL = 180
 
-class MQTTClient:
+
+class MQTTClient:  # pylint: disable=too-many-instance-attributes
     def __init__(self, hon: "Hon", mobile_id: str) -> None:
         self._client: mqtt5.Client | None = None
         self._hon = hon
@@ -24,6 +31,7 @@ class MQTTClient:
         self._appliances = hon.appliances
         self._connection = False
         self._subscribed = False
+        self._subscribed_at = 0.0
         self._needs_reauth = False
         self._watchdog_task: asyncio.Task[None] | None = None
 
@@ -197,20 +205,51 @@ class MQTTClient:
 
     def _subscribe_appliances(self) -> None:
         try:
-            for appliance in self._appliances:
-                self._subscribe(appliance)
+            for topic in self._topics():
+                self._subscribe(topic)
             self._subscribed = True
+            self._subscribed_at = time.monotonic()
         # Any failure (no client yet, timeout, awscrt error) only leaves _subscribed
         # False; the watchdog retries, so log it instead of crashing the caller.
         except Exception as e:  # pylint: disable=broad-exception-caught
             _LOGGER.error("Error subscribing to appliances: %s - %s", repr(e), str(e))
 
-    def _subscribe(self, appliance: HonAppliance) -> None:
-        for topic in appliance.info.get("topics", {}).get("subscribe", []):
-            self.client.subscribe(
-                mqtt5.SubscribePacket([mqtt5.Subscription(topic)])
-            ).result(10)
-            _LOGGER.info("Subscribed to topic %s", topic)
+    def _topics(self) -> list[str]:
+        # Zone clones of a multi-zone appliance share the base appliance's topics
+        topics: list[str] = []
+        for appliance in self._appliances:
+            for topic in appliance.info.get("topics", {}).get("subscribe", []):
+                if topic not in topics:
+                    topics.append(topic)
+        return topics
+
+    def _subscribe(self, topic: str) -> None:
+        suback = self.client.subscribe(
+            mqtt5.SubscribePacket([mqtt5.Subscription(topic)])
+        ).result(10)
+        codes = list(suback.reason_codes or [])
+        if not codes or any(int(code) >= 0x80 for code in codes):
+            raise RuntimeError(f"Subscription to {topic} refused: {codes}")
+        _LOGGER.info("Subscribed to topic %s", topic)
+
+    def _resubscribe_due(self) -> bool:
+        return (
+            self._subscribed
+            and time.monotonic() - self._subscribed_at >= RESUBSCRIBE_INTERVAL
+        )
+
+    def _refresh_subscriptions(self) -> None:
+        """Unsubscribe and subscribe again on the live connection."""
+        self._subscribed = False
+        if topics := self._topics():
+            try:
+                self.client.unsubscribe(
+                    mqtt5.UnsubscribePacket(topic_filters=topics)
+                ).result(10)
+            except Exception as e:  # pylint: disable=broad-exception-caught
+                _LOGGER.error("Error unsubscribing from appliances: %r", e)
+                return
+        self._subscribe_appliances()
 
     async def start_watchdog(self) -> None:
         if not self._watchdog_task or self._watchdog_task.done():
@@ -230,6 +269,11 @@ class MQTTClient:
                 elif not self._subscribed:
                     _LOGGER.info("Resubscribing to appliance topics")
                     self._subscribe_appliances()
+                elif self._resubscribe_due():
+                    _LOGGER.debug("Renewing appliance topic subscriptions")
+                    await asyncio.get_running_loop().run_in_executor(
+                        None, self._refresh_subscriptions
+                    )
             except Exception as error:  # pylint: disable=broad-except
                 # A transient failure inside _start() (token refresh, AWS token
                 # fetch, client build) used to escape and kill this task
