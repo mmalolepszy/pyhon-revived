@@ -1,6 +1,7 @@
 import asyncio
 import json
 import secrets
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any, Dict
 
 from awscrt import mqtt5
@@ -15,6 +16,7 @@ if TYPE_CHECKING:
 _LOGGER = log.get_logger(__name__)
 
 
+# pylint: disable=too-many-instance-attributes
 class MQTTClient:
     def __init__(self, hon: "Hon", mobile_id: str) -> None:
         self._client: mqtt5.Client | None = None
@@ -26,6 +28,8 @@ class MQTTClient:
         self._subscribed = False
         self._needs_reauth = False
         self._watchdog_task: asyncio.Task[None] | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._closed = False
 
     @property
     def client(self) -> mqtt5.Client:
@@ -34,6 +38,7 @@ class MQTTClient:
         raise AttributeError("Client is not set")
 
     async def create(self) -> "MQTTClient":
+        self._loop = asyncio.get_running_loop()
         await self._start()
         await self.start_watchdog()
         return self
@@ -99,6 +104,15 @@ class MQTTClient:
         _LOGGER.info("Lifecycle Disconnection - %s", str(lifecycle_disconnect_data))
 
     def _on_publish_received(self, data: mqtt5.PublishReceivedData) -> None:
+        # AWS CRT invokes callbacks on a worker thread. Handle the message on the
+        # owning asyncio loop instead, and ignore anything arriving after close.
+        if self._closed or not self._loop or self._loop.is_closed():
+            return
+        self._loop.call_soon_threadsafe(self._process_publish, data)
+
+    def _process_publish(self, data: mqtt5.PublishReceivedData) -> None:
+        if self._closed:
+            return
         if not (data and data.publish_packet and data.publish_packet.payload):
             return
         topic = data.publish_packet.topic or ""
@@ -114,6 +128,20 @@ class MQTTClient:
                 topic,
                 payload,
             )
+
+    async def close(self) -> None:
+        """Stop reconnects and ignore queued callbacks after unload."""
+        self._closed = True
+        if self._watchdog_task:
+            self._watchdog_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._watchdog_task
+            self._watchdog_task = None
+        if self._client:
+            self._client.stop()
+            self._client = None
+        self._connection = False
+        self._subscribed = False
 
     def _handle_message(self, topic: str, payload: Dict[str, Any]) -> None:
         _LOGGER.info("%s - %s", topic, payload)
@@ -217,7 +245,7 @@ class MQTTClient:
             self._watchdog_task = asyncio.create_task(self._watchdog())
 
     async def _watchdog(self) -> None:
-        while True:
+        while not self._closed:
             await asyncio.sleep(5)
             try:
                 if not self._connection:
