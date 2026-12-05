@@ -215,12 +215,22 @@ class MQTTClient:
         return topics
 
     def _subscribe(self, topic: str) -> None:
+        # A transport error or timeout raises from result() and leaves the client
+        # unsubscribed for the watchdog. A refusal is logged and the other topics
+        # still go ahead; refused topics are tried again on the next connection.
         suback = self.client.subscribe(
             mqtt5.SubscribePacket([mqtt5.Subscription(topic)])
         ).result(10)
         codes = list(suback.reason_codes or [])
-        if not codes or any(int(code) >= 0x80 for code in codes):
-            raise RuntimeError(f"Subscription to {topic} refused: {codes}")
+        refused = [code for code in codes if int(code) >= 0x80]
+        if refused or not codes:
+            _LOGGER.warning(
+                "Subscription to %s refused: %s",
+                topic,
+                ", ".join(getattr(code, "name", str(code)) for code in refused)
+                or "no reason code",
+            )
+            return
         _LOGGER.info("Subscribed to topic %s", topic)
 
     async def start_watchdog(self) -> None:

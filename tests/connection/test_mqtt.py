@@ -1,4 +1,5 @@
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -104,13 +105,14 @@ class FakeAck:  # pylint: disable=too-few-public-methods
 
 
 class FakeMqtt:  # pylint: disable=too-few-public-methods
-    def __init__(self, sub_codes: list[int] | None = None) -> None:
+    def __init__(self, refused: dict[str, int] | None = None) -> None:
         self.calls: list[list[str]] = []
-        self.sub_codes = [0] if sub_codes is None else sub_codes
+        self.refused = refused or {}
 
     def subscribe(self, packet: Any) -> FakeFuture:
-        self.calls.append([s.topic_filter for s in packet.subscriptions])
-        return FakeFuture(FakeAck(self.sub_codes))
+        topics = [s.topic_filter for s in packet.subscriptions]
+        self.calls.append(topics)
+        return FakeFuture(FakeAck([self.refused.get(t, 0) for t in topics]))
 
 
 def connected_client(hon: FakeHon, fake: FakeMqtt) -> MQTTClient:
@@ -130,8 +132,28 @@ async def test_subscribe_once_per_shared_topic(hon: FakeHon) -> None:
     assert client._subscribed
 
 
-async def test_refused_subscription_leaves_client_unsubscribed(hon: FakeHon) -> None:
+async def test_refused_topic_is_logged_and_others_still_subscribed(
+    hon: FakeHon, caplog: pytest.LogCaptureFixture
+) -> None:
     # pylint: disable=protected-access
-    client = connected_client(hon, FakeMqtt(sub_codes=[0x87]))
+    fake = FakeMqtt(refused={TOPIC: 0x87})
+    client = connected_client(hon, fake)
+    with caplog.at_level(logging.WARNING):
+        client._subscribe_appliances()
+    assert fake.calls == [[TOPIC], [DISCONNECTED]]
+    assert client._subscribed
+    records = [r for r in caplog.records if r.name == "pyhon.connection.mqtt"]
+    assert [r.levelno for r in records] == [logging.WARNING]
+    assert TOPIC in records[0].getMessage()
+    assert "135" in records[0].getMessage()
+
+
+async def test_subscribe_error_leaves_client_unsubscribed(hon: FakeHon) -> None:
+    # pylint: disable=protected-access
+    class Broken(FakeMqtt):
+        def subscribe(self, packet: Any) -> FakeFuture:
+            raise RuntimeError("timeout")
+
+    client = connected_client(hon, Broken())
     client._subscribe_appliances()
     assert not client._subscribed
