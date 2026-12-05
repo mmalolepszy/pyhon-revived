@@ -197,20 +197,31 @@ class MQTTClient:
 
     def _subscribe_appliances(self) -> None:
         try:
-            for appliance in self._appliances:
-                self._subscribe(appliance)
+            for topic in self._topics():
+                self._subscribe(topic)
             self._subscribed = True
         # Any failure (no client yet, timeout, awscrt error) only leaves _subscribed
         # False; the watchdog retries, so log it instead of crashing the caller.
         except Exception as e:  # pylint: disable=broad-exception-caught
             _LOGGER.error("Error subscribing to appliances: %s - %s", repr(e), str(e))
 
-    def _subscribe(self, appliance: HonAppliance) -> None:
-        for topic in appliance.info.get("topics", {}).get("subscribe", []):
-            self.client.subscribe(
-                mqtt5.SubscribePacket([mqtt5.Subscription(topic)])
-            ).result(10)
-            _LOGGER.info("Subscribed to topic %s", topic)
+    def _topics(self) -> list[str]:
+        # Zone clones of a multi-zone appliance share the base appliance's topics
+        topics: list[str] = []
+        for appliance in self._appliances:
+            for topic in appliance.info.get("topics", {}).get("subscribe", []):
+                if topic not in topics:
+                    topics.append(topic)
+        return topics
+
+    def _subscribe(self, topic: str) -> None:
+        suback = self.client.subscribe(
+            mqtt5.SubscribePacket([mqtt5.Subscription(topic)])
+        ).result(10)
+        codes = list(suback.reason_codes or [])
+        if not codes or any(int(code) >= 0x80 for code in codes):
+            raise RuntimeError(f"Subscription to {topic} refused: {codes}")
+        _LOGGER.info("Subscribed to topic %s", topic)
 
     async def start_watchdog(self) -> None:
         if not self._watchdog_task or self._watchdog_task.done():

@@ -88,3 +88,50 @@ async def test_unknown_topic_is_ignored(hon: FakeHon) -> None:
     handle(client, OTHER, {"parameters": [change]})
     assert [value(a, "tempSelZ2") for a in hon.appliances] == ["8", "8", "8"]
     assert hon.notified == 0
+
+
+class FakeFuture:  # pylint: disable=too-few-public-methods
+    def __init__(self, result: Any) -> None:
+        self._result = result
+
+    def result(self, _timeout: float) -> Any:
+        return self._result
+
+
+class FakeAck:  # pylint: disable=too-few-public-methods
+    def __init__(self, codes: list[int]) -> None:
+        self.reason_codes = codes
+
+
+class FakeMqtt:  # pylint: disable=too-few-public-methods
+    def __init__(self, sub_codes: list[int] | None = None) -> None:
+        self.calls: list[list[str]] = []
+        self.sub_codes = [0] if sub_codes is None else sub_codes
+
+    def subscribe(self, packet: Any) -> FakeFuture:
+        self.calls.append([s.topic_filter for s in packet.subscriptions])
+        return FakeFuture(FakeAck(self.sub_codes))
+
+
+def connected_client(hon: FakeHon, fake: FakeMqtt) -> MQTTClient:
+    # pylint: disable=protected-access
+    client = client_for(hon)
+    client._client = fake  # type: ignore[assignment]
+    client._subscribed = False
+    return client
+
+
+async def test_subscribe_once_per_shared_topic(hon: FakeHon) -> None:
+    # pylint: disable=protected-access
+    fake = FakeMqtt()
+    client = connected_client(hon, fake)
+    client._subscribe_appliances()
+    assert fake.calls == [[TOPIC], [DISCONNECTED]]
+    assert client._subscribed
+
+
+async def test_refused_subscription_leaves_client_unsubscribed(hon: FakeHon) -> None:
+    # pylint: disable=protected-access
+    client = connected_client(hon, FakeMqtt(sub_codes=[0x87]))
+    client._subscribe_appliances()
+    assert not client._subscribed
