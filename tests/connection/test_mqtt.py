@@ -10,6 +10,7 @@ import pytest
 
 from pyhon.appliance import HonAppliance
 from pyhon.connection.api import TestAPI as FakeAPI
+from pyhon.connection import mqtt as mqtt_module
 from pyhon.connection.mqtt import MQTTClient
 from pyhon.hon import Hon
 
@@ -238,3 +239,20 @@ async def test_dispatch_preserves_error_logging_and_next_message(
     assert "not json" in caplog.text
     assert [value(a, "tempSelZ2") for a in hon.appliances] == ["10", "10", "10"]
     assert hon.notified == 1
+
+
+def test_client_sets_short_keep_alive(
+    hon: FakeHon, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # pylint: disable=protected-access
+    built: dict[str, Any] = {}
+    monkeypatch.setattr(
+        mqtt_module.mqtt5_client_builder,
+        "websockets_with_custom_authorizer",
+        lambda **kwargs: built.update(kwargs),
+    )
+    client = client_for(hon)
+    client._api = SimpleNamespace(auth=SimpleNamespace(id_token="id"))  # type: ignore[assignment]
+    client._mobile_id = "mobile"
+    client._build_mqtt_client("token")
+    assert built["keep_alive_interval_sec"] == mqtt_module.KEEP_ALIVE_INTERVAL == 60
