@@ -11,6 +11,7 @@ import pytest
 
 from pyhon.appliance import HonAppliance
 from pyhon.connection.api import TestAPI as FakeAPI
+from pyhon.connection import mqtt as mqtt_module
 from pyhon.connection.mqtt import MQTTClient
 from pyhon.hon import Hon
 
@@ -300,10 +301,27 @@ async def test_refused_topic_is_logged_and_others_still_subscribed(
 
 async def test_subscribe_error_leaves_client_unsubscribed(hon: FakeHon) -> None:
     # pylint: disable=protected-access
-    class Broken(FakeMqtt):
+    class Broken(FakeMqtt):  # pylint: disable=too-few-public-methods
         def subscribe(self, packet: Any) -> FakeFuture:
             raise RuntimeError("timeout")
 
     client = connected_client(hon, Broken())
     client._subscribe_appliances()
     assert not client._subscribed
+
+
+def test_client_sets_short_keep_alive(
+    hon: FakeHon, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # pylint: disable=protected-access
+    built: dict[str, Any] = {}
+    monkeypatch.setattr(
+        mqtt_module.mqtt5_client_builder,
+        "websockets_with_custom_authorizer",
+        lambda **kwargs: built.update(kwargs),
+    )
+    client = client_for(hon)
+    client._api = SimpleNamespace(auth=SimpleNamespace(id_token="id"))  # type: ignore[assignment]
+    client._mobile_id = "mobile"
+    client._build_mqtt_client("token")
+    assert built["keep_alive_interval_sec"] == mqtt_module.KEEP_ALIVE_INTERVAL == 60

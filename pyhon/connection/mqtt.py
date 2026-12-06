@@ -15,6 +15,12 @@ if TYPE_CHECKING:
 
 _LOGGER = log.get_logger(__name__)
 
+# The client only receives, so without a short keep-alive it sends nothing for
+# minutes. A NAT or router that drops idle TCP mappings then cuts the connection
+# silently: the cloud stops delivering, and pyhon notices only at the next
+# PINGREQ. The awscrt default is 1200 s.
+KEEP_ALIVE_INTERVAL = 60
+
 
 # pylint: disable=too-many-instance-attributes
 class MQTTClient:
@@ -221,6 +227,7 @@ class MQTTClient:
             on_lifecycle_disconnection=self._on_lifecycle_disconnection,
             on_publish_received=self._on_publish_received,
             enable_metrics_collection=False,
+            keep_alive_interval_sec=KEEP_ALIVE_INTERVAL,
         )
 
     def _subscribe_appliances(self) -> None:
