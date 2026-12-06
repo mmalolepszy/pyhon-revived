@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -256,6 +257,74 @@ async def test_dispatch_preserves_error_logging_and_next_message(
     assert "not json" in caplog.text
     assert [value(a, "tempSelZ2") for a in hon.appliances] == ["10", "10", "10"]
     assert hon.notified == 1
+
+
+class FakeFuture:  # pylint: disable=too-few-public-methods
+    def __init__(self, result: Any) -> None:
+        self._result = result
+
+    def result(self, _timeout: float) -> Any:
+        return self._result
+
+
+class FakeAck:  # pylint: disable=too-few-public-methods
+    def __init__(self, codes: list[int]) -> None:
+        self.reason_codes = codes
+
+
+class FakeMqtt:  # pylint: disable=too-few-public-methods
+    def __init__(self, refused: dict[str, int] | None = None) -> None:
+        self.calls: list[list[str]] = []
+        self.refused = refused or {}
+
+    def subscribe(self, packet: Any) -> FakeFuture:
+        topics = [s.topic_filter for s in packet.subscriptions]
+        self.calls.append(topics)
+        return FakeFuture(FakeAck([self.refused.get(t, 0) for t in topics]))
+
+
+def connected_client(hon: FakeHon, fake: FakeMqtt) -> MQTTClient:
+    # pylint: disable=protected-access
+    client = client_for(hon)
+    client._client = fake  # type: ignore[assignment]
+    client._subscribed = False
+    return client
+
+
+async def test_subscribe_once_per_shared_topic(hon: FakeHon) -> None:
+    # pylint: disable=protected-access
+    fake = FakeMqtt()
+    client = connected_client(hon, fake)
+    client._subscribe_appliances()
+    assert fake.calls == [[TOPIC], [DISCONNECTED]]
+    assert client._subscribed
+
+
+async def test_refused_topic_is_logged_and_others_still_subscribed(
+    hon: FakeHon, caplog: pytest.LogCaptureFixture
+) -> None:
+    # pylint: disable=protected-access
+    fake = FakeMqtt(refused={TOPIC: 0x87})
+    client = connected_client(hon, fake)
+    with caplog.at_level(logging.WARNING):
+        client._subscribe_appliances()
+    assert fake.calls == [[TOPIC], [DISCONNECTED]]
+    assert client._subscribed
+    records = [r for r in caplog.records if r.name == "pyhon.connection.mqtt"]
+    assert [r.levelno for r in records] == [logging.WARNING]
+    assert TOPIC in records[0].getMessage()
+    assert "135" in records[0].getMessage()
+
+
+async def test_subscribe_error_leaves_client_unsubscribed(hon: FakeHon) -> None:
+    # pylint: disable=protected-access
+    class Broken(FakeMqtt):  # pylint: disable=too-few-public-methods
+        def subscribe(self, packet: Any) -> FakeFuture:
+            raise RuntimeError("timeout")
+
+    client = connected_client(hon, Broken())
+    client._subscribe_appliances()
+    assert not client._subscribed
 
 
 def test_client_sets_short_keep_alive(
