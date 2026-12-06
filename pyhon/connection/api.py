@@ -193,6 +193,8 @@ class HonAPI:
         url = f"{const.API_URL}/commands/v1/maintenance-cycle"
         params = {"macAddress": appliance.mac_address}
         async with self._hon.get(url, params=params) as response:
+            if response.status == 429:
+                raise exceptions.HonRateLimitError(url)
             maintenance: Dict[str, Any] = (await response.json()).get("payload", {})
         return maintenance
 

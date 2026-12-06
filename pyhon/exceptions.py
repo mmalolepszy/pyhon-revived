@@ -16,3 +16,7 @@ class NoAuthenticationException(Exception):
 
 class ApiError(Exception):
     pass
+
+
+class HonRateLimitError(ApiError):
+    """The hOn cloud answered 429 Too Many Requests."""

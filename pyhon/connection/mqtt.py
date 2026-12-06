@@ -162,7 +162,19 @@ class MQTTClient:
             return
         for appliance in appliances:
             self._update_appliance(appliance, topic, payload)
+        if "appliancestatus" in topic and self._cycle_finished(payload):
+            self._hon.cycle_finished(appliances[0].mac_address)
         self._hon.notify()
+
+    @staticmethod
+    def _cycle_finished(payload: Dict[str, Any]) -> bool:
+        """machMode changed to 7 (END_MODE)."""
+        return any(
+            parameter.get("parName") == "machMode"
+            and str(parameter.get("parNewVal")) == "7"
+            and str(parameter.get("parOldVal")) != "7"
+            for parameter in payload.get("parameters", [])
+        )
 
     @staticmethod
     def _update_appliance(

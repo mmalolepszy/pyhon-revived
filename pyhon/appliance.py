@@ -1,7 +1,7 @@
 import asyncio
 import importlib
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional, Dict, Any, TYPE_CHECKING, List, TypeVar, overload, Self
 
@@ -44,6 +44,8 @@ class HonAppliance:
 
         self._commands: Dict[str, HonCommand] = {}
         self._statistics: Dict[str, Any] = {}
+        self._maintenance: Dict[str, Any] = {}
+        self._maintenance_read_at: Optional[datetime] = None
         self._attributes: Dict[str, Any] = {}
         self._zone: int = zone
         self._additional_data: Dict[str, Any] = {}
@@ -180,6 +182,15 @@ class HonAppliance:
         return self._statistics
 
     @property
+    def maintenance(self) -> Dict[str, Any]:
+        return self._maintenance
+
+    @property
+    def maintenance_read_at(self) -> Optional[datetime]:
+        """When the maintenance data was read (UTC); remaining times count from it."""
+        return self._maintenance_read_at
+
+    @property
     def info(self) -> Dict[str, Any]:
         return self._info
 
@@ -242,7 +253,16 @@ class HonAppliance:
 
     async def load_statistics(self) -> None:
         self._statistics = await self.api.load_statistics(self)
-        self._statistics |= await self.api.load_maintenance(self)
+        try:
+            self.update_maintenance(await self.api.load_maintenance(self))
+        except exceptions.ApiError as error:
+            _LOGGER.warning("%s: maintenance data not read: %s", self.nick_name, error)
+
+    def update_maintenance(self, maintenance: Dict[str, Any]) -> None:
+        self._maintenance = maintenance
+        self._maintenance_read_at = datetime.now(timezone.utc)
+        # Also in statistics, where it was before (device info, data archive)
+        self._statistics |= maintenance
 
     async def update(self, force: bool = False) -> None:
         now = datetime.now()

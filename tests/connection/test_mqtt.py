@@ -31,9 +31,13 @@ class FakeHon:  # pylint: disable=too-few-public-methods
     def __init__(self, appliances: list[HonAppliance]) -> None:
         self.appliances = appliances
         self.notified = 0
+        self.finished: list[str] = []
 
     def notify(self) -> None:
         self.notified += 1
+
+    def cycle_finished(self, mac: str) -> None:
+        self.finished.append(mac)
 
 
 @pytest.fixture(name="hon")
@@ -86,6 +90,19 @@ async def test_status_update_reaches_every_zone_and_base(hon: FakeHon) -> None:
     assert [a.zone for a in hon.appliances] == [1, 2, 0]
     assert [value(a, "tempSelZ2") for a in hon.appliances] == ["10", "10", "10"]
     assert hon.notified == 1
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "finished"),
+    [("2", "7", True), ("7", "7", False), ("7", "1", False), ("2", "3", False)],
+)
+async def test_cycle_end_is_reported_once(
+    hon: FakeHon, old: str, new: str, finished: bool
+) -> None:
+    client = client_for(hon)
+    change = {"parName": "machMode", "parOldVal": old, "parNewVal": new}
+    handle(client, TOPIC, {"parameters": [change]})
+    assert hon.finished == (["aa-bb-cc-dd-ee-ff"] if finished else [])
 
 
 async def test_presence_reaches_every_zone_and_base(hon: FakeHon) -> None:
