@@ -1,9 +1,11 @@
 """Tests for pyhon.troubleshooting (no network: the lists are bundled with pyhon)."""
 
 import asyncio
+import importlib
 import json
 from importlib import resources
 from pathlib import Path
+from typing import Any, Dict, List
 
 import pytest
 
@@ -107,13 +109,62 @@ def test_conflicting_codes() -> None:
             "title": "TROUBLESHOOTING:HAIER:WM.1234.E2:TITLE",
         },
     ]
-    assert conflicting_codes(entries) == {
-        "8000000000000": [
-            "E4 (TROUBLESHOOTING:HAIER:WM.959.E4:TITLE)",
-            "F4 (TROUBLESHOOTING:HAIER:WM.1234.F4:TITLE)",
-        ]
-    }
+    assert conflicting_codes(entries) == {"8000000000000": "E4/F4"}
     assert not conflicting_codes(ENTRIES)
+
+
+def test_entry_with_user_error_code_wins_over_same_title() -> None:
+    # TD 959: the same title twice, once without userErrorCode
+    title = "TROUBLESHOOTING:HAIER:TD.959.10000:TITLE"
+    entries = [
+        {"errorCode": "10000", "title": title},
+        {"errorCode": "10000", "userErrorCode": "F7", "title": title},
+        {"errorCode": "01", "title": "TROUBLESHOOTING:HAIER:TD.959.E3:TITLE"},
+        {
+            "errorCode": "01",
+            "userErrorCode": "E03",
+            "title": "TROUBLESHOOTING:HAIER:TD.959.E3:TITLE",
+        },
+    ]
+    assert [error.code for error in decode_errors("10000", entries)] == ["F7"]
+    assert [error.code for error in decode_errors("01", entries)] == ["E03"]
+    assert not conflicting_codes(entries)
+    assert [entry.get("userErrorCode") for entry in compact_entries(entries)] == [
+        "E03",
+        "F7",
+    ]
+
+
+def test_different_display_codes_are_joined() -> None:
+    entries = [
+        {
+            "errorCode": "02",
+            "userErrorCode": "E05",
+            "title": "TROUBLESHOOTING:HAIER:TD.959.E05:TITLE",
+        },
+        {
+            "errorCode": "02",
+            "userErrorCode": "F31",
+            "title": "TROUBLESHOOTING:HAIER:TD.1234.F31:TITLE",
+        },
+        {
+            "errorCode": "02",
+            "userErrorCode": "E05",
+            "title": "TROUBLESHOOTING:HAIER:TD.777.E05:TITLE",
+        },
+    ]
+    compact = compact_entries(entries)
+    assert compact == [
+        {
+            "errorCode": "02",
+            "userErrorCode": "E05/F31",
+            "title": "TROUBLESHOOTING:HAIER:TD.959.E05:TITLE",
+        }
+    ]
+    assert compact_entries(compact) == compact
+    assert [error.code for error in decode_errors("02", entries)] == ["E05/F31"]
+    assert conflicting_codes(entries) == {"02": "E05/F31"}
+    assert conflicting_codes(compact) == {"02": "E05/F31"}
 
 
 def test_code_from_title() -> None:
@@ -221,3 +272,27 @@ def test_appliance_errors_decode_the_raw_text(
     """
     monkeypatch.setattr(troubleshooting, "_BUNDLED", {})
     assert _appliance_with_errors(tmp_path, raw).error_codes == codes
+
+
+def test_script_skips_brand_lists_equal_to_the_general_list() -> None:
+    script = importlib.import_module("scripts.update_troubleshooting")
+    general = [ENTRIES[0]]
+    candy = [ENTRIES[0], ENTRIES[3]]
+
+    class FakeApi:  # pylint: disable=too-few-public-methods
+        async def load_troubleshooting(
+            self, appliance_type: str, brand: str
+        ) -> List[Dict[str, Any]]:
+            assert appliance_type == "WM"
+            return candy if brand == "candy" else general
+
+    conflicts: Dict[str, Dict[str, str]] = {}
+    failed: List[str] = []
+    lists = asyncio.run(
+        script._download_type(  # pylint: disable=protected-access
+            FakeApi(), "WM", ["haier", "candy"], conflicts, failed
+        )
+    )
+    assert sorted(lists) == ["", "candy"]
+    assert lists["candy"] == compact_entries(candy)
+    assert not conflicts and not failed

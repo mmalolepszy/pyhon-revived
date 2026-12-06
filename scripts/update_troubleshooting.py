@@ -11,10 +11,12 @@ Without the environment variables it asks for the login. It requests
 and for every brand, and keeps only the fields pyhon reads. The lists hold no
 account data; review the diff before committing the file.
 
-It also prints every ``errorCode`` that stands for different display codes in
-one list (the file keeps the first entry, e.g. when two series use the same
-bit for different codes) and every request that failed (the other lists are
-still written, the exit code is 1). Check both before committing.
+A brand list that equals the list without brand is not stored: pyhon falls
+back to that list (``troubleshooting_entries``). The script also prints every
+``errorCode`` that stands for different display codes in one list (two series
+use the same bit for different codes; the file joins them, e.g. ``E05/F31``)
+and every request that failed (the other lists are still written, the exit
+code is 1). Check both before committing.
 """
 
 import argparse
@@ -42,7 +44,7 @@ META = {
 }
 
 
-Conflicts = Dict[str, Dict[str, List[str]]]
+Conflicts = Dict[str, Dict[str, str]]
 
 
 async def _download_type(
@@ -52,7 +54,11 @@ async def _download_type(
     conflicts: Conflicts,
     failed: List[str],
 ) -> Dict[str, List[Dict[str, Any]]]:
-    """The compact lists of one appliance type, without brand and per brand."""
+    """The compact lists of one appliance type, without brand and per brand.
+
+    A brand list equal to the list without brand is left out (pyhon falls back
+    to that list).
+    """
     lists: Dict[str, List[Dict[str, Any]]] = {}
     for brand in ["", *brands]:
         name = f"{appliance_type.upper()}/{brand.lower() or '-'}"
@@ -61,10 +67,12 @@ async def _download_type(
         except Exception as error:  # pylint: disable=broad-exception-caught
             failed.append(f"{name}: {error!r}")
             continue
+        compact = compact_entries(entries)
+        if not compact or (brand and compact == lists.get("")):
+            continue
         if found := conflicting_codes(entries):
             conflicts[name] = found
-        if compact := compact_entries(entries):
-            lists[brand.lower()] = compact
+        lists[brand.lower()] = compact
     return lists
 
 
@@ -74,8 +82,8 @@ async def download(
     """Request the lists; return the file content, the conflicts and failures.
 
     A conflict is an ``errorCode`` that stands for different display codes in
-    one list; the file keeps the first entry, so these cases are listed for a
-    manual check. A request that fails is reported and skipped.
+    one list; the file joins them (``E05/F31``), and these cases are listed for
+    a manual check. A request that fails is reported and skipped.
     """
     data: Dict[str, Any] = {"_meta": META}
     conflicts: Conflicts = {}
@@ -90,7 +98,7 @@ async def download(
 
 
 def report(conflicts: Conflicts) -> List[str]:
-    """One line per conflict: ``WM/haier <errorCode>: kept E4 (...); also F4 (...)``.
+    """One line per conflict: ``TD/- <errorCode>: E05/F31``.
 
     A brand list contains the general entries of its type as well, so a
     conflict that the list without brand already shows is not repeated.
@@ -101,9 +109,7 @@ def report(conflicts: Conflicts) -> List[str]:
         general = conflicts.get(f"{appliance_type}/-", {}) if brand != "-" else {}
         for key, codes in found.items():
             if general.get(key) != codes:
-                lines.append(
-                    f"{name} {key}: kept {codes[0]}; also {', '.join(codes[1:])}"
-                )
+                lines.append(f"{name} {key}: {codes}")
     return lines
 
 
@@ -139,7 +145,7 @@ def main() -> None:
         print(f"failed {line}", file=sys.stderr)
     print(
         f"conflicts: {len(lines) or 'none'} (same errorCode, other display code;"
-        f" first entry kept), failed requests: {len(failed) or 'none'}"
+        f" codes joined), failed requests: {len(failed) or 'none'}"
     )
     if failed:
         sys.exit(1)

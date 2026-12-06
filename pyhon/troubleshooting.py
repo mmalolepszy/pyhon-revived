@@ -100,13 +100,48 @@ def error_bits(raw: str) -> List[str]:
     return bits
 
 
-def _index(entries: Iterable[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
-    result: Dict[str, Dict[str, Any]] = {}
+def _merge(entries: Iterable[Any]) -> Dict[str, Dict[str, Any]]:
+    """One entry per ``errorCode``, in the order the codes first appear.
+
+    The cloud lists some codes several times. Entries with the same title are
+    the same error, and the one with ``userErrorCode`` wins: without it the
+    code would come from the title (``E10000`` instead of ``F7``). When the
+    remaining entries stand for different display codes (the series is not in
+    the list, e.g. TD ``02`` is ``E05`` or ``F31``), the codes are joined into
+    ``userErrorCode`` (``E05/F31``); title and steps are those of the first
+    entry. Merged entries merge to themselves, so the result is stable.
+    """
+    by_key: Dict[str, Dict[str, Dict[str, Any]]] = {}
     for entry in entries:
+        if not isinstance(entry, dict):
+            continue
         key = _entry_key(entry)
-        if key and key not in result:
-            result[key] = entry
+        if not key:
+            continue
+        by_title = by_key.setdefault(key, {})
+        title = str(entry.get("title", ""))
+        kept = by_title.get(title)
+        if kept is None or (
+            entry.get("userErrorCode") and not kept.get("userErrorCode")
+        ):
+            by_title[title] = entry
+    result: Dict[str, Dict[str, Any]] = {}
+    for key, by_title in by_key.items():
+        picked = list(by_title.values())
+        codes: List[str] = []
+        for entry in picked:
+            for code in _display_code(entry, key).split("/"):
+                if code not in codes:
+                    codes.append(code)
+        merged = dict(picked[0])
+        if len(codes) > 1:
+            merged["userErrorCode"] = "/".join(codes)
+        result[key] = merged
     return result
+
+
+def _index(entries: Iterable[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    return _merge(entries)
 
 
 def _make_error(raw: str, entry: Optional[Dict[str, Any]]) -> HonError:
@@ -152,17 +187,12 @@ def compact_entries(entries: Iterable[Any]) -> List[Dict[str, Any]]:
     """Reduce troubleshooting entries to the fields :func:`decode_errors` reads.
 
     Keeps ``errorCode``, ``userErrorCode``, ``platform``, ``title`` and the step
-    titles, drops entries without a code and duplicate codes (the first entry
-    wins, as in :func:`decode_errors`) and sorts by code, so the bundled file
-    stays small and a regenerated file gives a reviewable diff.
+    titles, drops entries without a code, merges duplicate codes as
+    :func:`decode_errors` does (see :func:`_merge`) and sorts by code, so the
+    bundled file stays small and a regenerated file gives a reviewable diff.
     """
     result: Dict[str, Dict[str, Any]] = {}
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        key = _entry_key(entry)
-        if not key or key in result:
-            continue
+    for key, entry in _merge(entries).items():
         compact = {
             name: entry[name]
             for name in _KEEP_FIELDS
@@ -179,29 +209,19 @@ def compact_entries(entries: Iterable[Any]) -> List[Dict[str, Any]]:
     return [result[key] for key in sorted(result)]
 
 
-def conflicting_codes(entries: Iterable[Any]) -> Dict[str, List[str]]:
+def conflicting_codes(entries: Iterable[Any]) -> Dict[str, str]:
     """Error codes that stand for more than one display code in one list.
 
-    :func:`compact_entries` and :func:`decode_errors` keep the first entry of
-    an ``errorCode``. When the same code belongs to different display codes
-    (the title keys name the series, e.g. ``WM.959.E4``), only the first one
-    is used; ``scripts/update_troubleshooting.py`` lists these cases so they
-    can be checked. Returns ``{errorCode: ["E4 (title key)", ...]}``.
+    :func:`compact_entries` and :func:`decode_errors` report such a code with
+    all its display codes joined (``E05/F31``, see :func:`_merge`), because the
+    list does not say which series an appliance belongs to;
+    ``scripts/update_troubleshooting.py`` lists these cases so they can be
+    checked. Returns ``{errorCode: "E05/F31"}``.
     """
-    found: Dict[str, Dict[str, str]] = {}
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        key = _entry_key(entry)
-        if not key:
-            continue
-        found.setdefault(key, {}).setdefault(
-            _display_code(entry, key), str(entry.get("title", ""))
-        )
     return {
-        key: [f"{code} ({title})" for code, title in codes.items()]
-        for key, codes in sorted(found.items())
-        if len(codes) > 1
+        key: str(entry["userErrorCode"])
+        for key, entry in sorted(_merge(entries).items())
+        if "/" in str(entry.get("userErrorCode", ""))
     }
 
 
