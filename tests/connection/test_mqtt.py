@@ -1,13 +1,18 @@
+import asyncio
 import json
 import logging
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from pyhon.appliance import HonAppliance
 from pyhon.connection.api import TestAPI as FakeAPI
 from pyhon.connection.mqtt import MQTTClient
+from pyhon.hon import Hon
 
 TOPIC = "haier/things/aa-bb-cc-dd-ee-ff/event/appliancestatus/update"
 DISCONNECTED = "$aws/events/presence/disconnected/aa-bb-cc-dd-ee-ff"
@@ -56,6 +61,13 @@ def client_for(hon: FakeHon) -> MQTTClient:
     client = MQTTClient.__new__(MQTTClient)
     client._hon = hon  # type: ignore[assignment]
     client._appliances = hon.appliances
+    # Same defaults as MQTTClient.__init__ (bypassed by __new__ above).
+    client._loop = None
+    client._closed = False
+    client._watchdog_task = None
+    client._client = None
+    client._connection = False
+    client._subscribed = False
     return client
 
 
@@ -89,6 +101,144 @@ async def test_unknown_topic_is_ignored(hon: FakeHon) -> None:
     handle(client, OTHER, {"parameters": [change]})
     assert [value(a, "tempSelZ2") for a in hon.appliances] == ["8", "8", "8"]
     assert hon.notified == 0
+
+
+def publish_event(topic: str, payload: dict[str, Any]) -> SimpleNamespace:
+    return SimpleNamespace(
+        publish_packet=SimpleNamespace(
+            topic=topic,
+            payload=json.dumps(payload).encode(),
+        )
+    )
+
+
+async def test_publish_received_runs_on_event_loop(hon: FakeHon) -> None:
+    client = client_for(hon)
+    # pylint: disable=protected-access
+    client._loop = asyncio.get_running_loop()
+    thread_ids: list[int] = []
+
+    def notify() -> None:
+        thread_ids.append(threading.get_ident())
+
+    hon.notify = notify  # type: ignore[method-assign]
+    change = {"parName": "tempSelZ2", "parOldVal": "8", "parNewVal": "10"}
+    event = publish_event(TOPIC, {"parameters": [change]})
+    # AWS CRT invokes the callback on a worker thread; the message must still
+    # be handled on the owning event loop.
+    await asyncio.to_thread(client._on_publish_received, event)
+    await asyncio.sleep(0)
+    assert [value(a, "tempSelZ2") for a in hon.appliances] == ["10", "10", "10"]
+    assert thread_ids == [threading.get_ident()]
+
+
+async def test_late_publish_after_close_is_ignored(hon: FakeHon) -> None:
+    client = client_for(hon)
+    # pylint: disable=protected-access
+    client._loop = asyncio.get_running_loop()
+    await client.close()
+    change = {"parName": "tempSelZ2", "parOldVal": "8", "parNewVal": "10"}
+    event = publish_event(TOPIC, {"parameters": [change]})
+    client._on_publish_received(event)
+    await asyncio.sleep(0)
+    assert [value(a, "tempSelZ2") for a in hon.appliances] == ["8", "8", "8"]
+    assert hon.notified == 0
+    # Direct dispatch after close is also a no-op.
+    client._process_publish(event)
+    assert [value(a, "tempSelZ2") for a in hon.appliances] == ["8", "8", "8"]
+    assert hon.notified == 0
+
+
+async def test_close_cancels_watchdog_and_stops_client(hon: FakeHon) -> None:
+    client = client_for(hon)
+    # pylint: disable=protected-access
+    transport = Mock()
+    client._client = transport
+    watchdog = asyncio.create_task(asyncio.sleep(999))
+    client._watchdog_task = watchdog
+    await client.close()
+    await client.close()
+    assert watchdog.cancelled()
+    assert client._watchdog_task is None
+    transport.stop.assert_called_once()
+    assert client._client is None
+    assert client._closed is True
+
+
+async def test_hon_close_closes_mqtt_client_then_api() -> None:
+    hon = Hon()
+    mqtt_client = SimpleNamespace(close=AsyncMock())
+    api = SimpleNamespace(close=AsyncMock())
+    # pylint: disable=protected-access
+    hon._mqtt_client = mqtt_client
+    hon._api = api
+    calls = Mock()
+    calls.attach_mock(mqtt_client.close, "mqtt")
+    calls.attach_mock(api.close, "api")
+    hon.subscribe_updates(Mock())
+    await hon.close()
+    assert [entry[0] for entry in calls.mock_calls] == ["mqtt", "api"]
+    mqtt_client.close.assert_awaited_once()
+    api.close.assert_awaited_once()
+    assert hon._mqtt_client is None
+    assert hon._notify_function is None
+
+
+async def test_queued_publish_is_ignored_after_close(hon: FakeHon) -> None:
+    client = client_for(hon)
+    # pylint: disable=protected-access
+    client._loop = asyncio.get_running_loop()
+    change = {"parName": "tempSelZ2", "parNewVal": "10"}
+    client._on_publish_received(publish_event(TOPIC, {"parameters": [change]}))
+    await client.close()
+    await asyncio.sleep(0)
+    assert [value(a, "tempSelZ2") for a in hon.appliances] == ["8", "8", "8"]
+    assert hon.notified == 0
+
+
+async def test_hon_close_closes_api_when_mqtt_close_fails() -> None:
+    hon = Hon()
+    # pylint: disable=protected-access
+    hon._mqtt_client = SimpleNamespace(
+        close=AsyncMock(side_effect=RuntimeError("stop failed"))
+    )
+    hon._api = SimpleNamespace(close=AsyncMock())
+    callback = Mock()
+    hon.subscribe_updates(callback)
+    with pytest.raises(RuntimeError, match="stop failed"):
+        await hon.close()
+    hon._api.close.assert_awaited_once()
+    hon.notify()
+    callback.assert_not_called()
+
+
+async def test_create_captures_owning_event_loop(hon: FakeHon) -> None:
+    client = client_for(hon)
+    # pylint: disable=protected-access
+    client._start = AsyncMock()
+    client.start_watchdog = AsyncMock()
+    assert await client.create() is client
+    assert client._loop is asyncio.get_running_loop()
+    client._start.assert_awaited_once()
+    client.start_watchdog.assert_awaited_once()
+
+
+async def test_dispatch_preserves_error_logging_and_next_message(
+    hon: FakeHon, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = client_for(hon)
+    # pylint: disable=protected-access
+    client._loop = asyncio.get_running_loop()
+    malformed = publish_event(TOPIC, {})
+    malformed.publish_packet.payload = b"not json"
+    client._on_publish_received(malformed)
+    change = {"parName": "tempSelZ2", "parNewVal": "10"}
+    client._on_publish_received(publish_event(TOPIC, {"parameters": [change]}))
+    await asyncio.sleep(0)
+    assert "MQTT message handling failed" in caplog.text
+    assert "not json" in caplog.text
+    assert [value(a, "tempSelZ2") for a in hon.appliances] == ["10", "10", "10"]
+    assert hon.notified == 1
 
 
 class FakeFuture:  # pylint: disable=too-few-public-methods
