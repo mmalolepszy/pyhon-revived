@@ -1,7 +1,7 @@
 """Tests for pyhon.troubleshooting (no network: the lists are bundled with pyhon)."""
 
 import asyncio
-import importlib
+import importlib.util
 import json
 from importlib import resources
 from pathlib import Path
@@ -274,8 +274,18 @@ def test_appliance_errors_decode_the_raw_text(
     assert _appliance_with_errors(tmp_path, raw).error_codes == codes
 
 
+def _load_update_script() -> Any:
+    """Load scripts/update_troubleshooting.py by path; ``scripts`` is no package."""
+    path = Path(__file__).resolve().parents[1] / "scripts" / "update_troubleshooting.py"
+    spec = importlib.util.spec_from_file_location("update_troubleshooting", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def test_script_skips_brand_lists_equal_to_the_general_list() -> None:
-    script = importlib.import_module("scripts.update_troubleshooting")
+    script = _load_update_script()
     general = [ENTRIES[0]]
     candy = [ENTRIES[0], ENTRIES[3]]
 
