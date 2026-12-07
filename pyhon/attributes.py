@@ -55,4 +55,5 @@ class HonAttribute:
         return True
 
     def __str__(self) -> str:
-        return self._value
+        # str() so a numeric parNewVal does not make str(attribute) raise
+        return str(self._value)
