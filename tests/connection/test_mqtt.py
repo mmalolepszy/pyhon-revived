@@ -73,6 +73,13 @@ def client_for(hon: FakeHon) -> MQTTClient:
     client._client = None
     client._connection = False
     client._subscribed = False
+    client._subscribe_task = None
+    client._generation = 0
+    client._renewal = None
+    client._connected_at = None
+    client._next_renewal_try = 0.0
+    client._event_ids = {}
+    client._offline_since_event = set()
     return client
 
 
@@ -340,5 +347,192 @@ def test_client_sets_short_keep_alive(
     client = client_for(hon)
     client._api = SimpleNamespace(auth=SimpleNamespace(id_token="id"))  # type: ignore[assignment]
     client._mobile_id = "mobile"
-    client._build_mqtt_client("token")
+    client._build_mqtt_client("token", 1)
     assert built["keep_alive_interval_sec"] == mqtt_module.KEEP_ALIVE_INTERVAL == 60
+
+
+def status(event_id: int, value_: str = "10") -> dict[str, Any]:
+    change = {"parName": "tempSelZ2", "parOldVal": "8", "parNewVal": value_}
+    return {"parameters": [change], "eventId": str(event_id)}
+
+
+def mqtt_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.name == "pyhon.connection.mqtt"]
+
+
+async def test_event_id_gap_is_logged_as_warning(
+    hon: FakeHon, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = client_for(hon)
+    with caplog.at_level(logging.INFO):
+        handle(client, TOPIC, status(100))
+        handle(client, TOPIC, status(101))
+        handle(client, TOPIC, status(104))
+    missed = [r for r in mqtt_records(caplog) if "missed" in r.getMessage()]
+    assert [r.levelno for r in missed] == [logging.WARNING]
+    assert "2 MQTT messages missed (eventId 101 -> 104)" in missed[0].getMessage()
+
+
+async def test_event_id_gap_while_appliance_offline_is_info(
+    hon: FakeHon, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = client_for(hon)
+    with caplog.at_level(logging.INFO):
+        handle(client, TOPIC, status(100))
+        handle(client, DISCONNECTED, {"disconnectReason": "CONNECTION_LOST"})
+        handle(client, TOPIC, status(103))
+        handle(client, TOPIC, status(105))
+    missed = [r for r in mqtt_records(caplog) if "missed" in r.getMessage()]
+    # The first gap covers the appliance being offline, the second one does not
+    assert [r.levelno for r in missed] == [logging.INFO, logging.WARNING]
+
+
+async def test_event_id_reset_is_not_a_gap(
+    hon: FakeHon, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = client_for(hon)
+    with caplog.at_level(logging.INFO):
+        handle(client, TOPIC, status(251))
+        handle(client, TOPIC, status(0))
+        handle(client, TOPIC, status(1))
+    assert not [r for r in mqtt_records(caplog) if "missed" in r.getMessage()]
+
+
+async def test_duplicate_message_is_ignored(hon: FakeHon) -> None:
+    client = client_for(hon)
+    handle(client, TOPIC, status(100, "10"))
+    # The same message from the second client while the connection is renewed
+    handle(client, TOPIC, status(100, "12"))
+    assert [value(a, "tempSelZ2") for a in hon.appliances] == ["10", "10", "10"]
+    assert hon.notified == 1
+
+
+async def test_message_without_event_id_is_handled(hon: FakeHon) -> None:
+    client = client_for(hon)
+    change = {"parName": "tempSelZ2", "parOldVal": "8", "parNewVal": "10"}
+    handle(client, TOPIC, {"parameters": [change]})
+    handle(client, TOPIC, {"parameters": [change]})
+    assert hon.notified == 2
+
+
+async def test_connection_success_subscribes_without_watchdog(hon: FakeHon) -> None:
+    # pylint: disable=protected-access
+    fake = FakeMqtt()
+    client = connected_client(hon, fake)
+    client._loop = asyncio.get_running_loop()
+    settings = SimpleNamespace(negotiated_settings=None)
+    await asyncio.to_thread(client._on_lifecycle_connection_success, settings, 0)
+    await asyncio.sleep(0)
+    assert client._subscribe_task is not None
+    await client._subscribe_task
+    assert fake.calls == [[TOPIC], [DISCONNECTED]]
+    assert client._subscribed
+    assert client._connection
+
+
+async def test_events_of_a_replaced_client_are_ignored(
+    hon: FakeHon, caplog: pytest.LogCaptureFixture
+) -> None:
+    # pylint: disable=protected-access
+    client = connected_client(hon, FakeMqtt())
+    client._generation = 2
+    client._connection = True
+    client._subscribed = True
+    with caplog.at_level(logging.WARNING):
+        client._on_lifecycle_disconnection(SimpleNamespace(), 1)
+        client._on_lifecycle_connection_success(
+            SimpleNamespace(negotiated_settings=None), 1
+        )
+    assert client._connection and client._subscribed
+    assert not mqtt_records(caplog)
+
+
+async def test_unexpected_disconnection_is_a_warning(
+    hon: FakeHon, caplog: pytest.LogCaptureFixture
+) -> None:
+    # pylint: disable=protected-access
+    client = connected_client(hon, FakeMqtt())
+    client._connection = True
+    with caplog.at_level(logging.WARNING):
+        client._on_lifecycle_disconnection(SimpleNamespace(), 0)
+    assert not client._connection
+    assert [r.levelno for r in mqtt_records(caplog)] == [logging.WARNING]
+
+
+def renewal_client(
+    hon: FakeHon, monkeypatch: pytest.MonkeyPatch, connects: bool
+) -> tuple[MQTTClient, Mock, Mock]:
+    # pylint: disable=protected-access
+    old, new = Mock(), Mock()
+    new.subscribe = FakeMqtt().subscribe
+    client = connected_client(hon, old)  # type: ignore[arg-type]
+    client._loop = asyncio.get_running_loop()
+    client._connection = client._subscribed = True
+    client._api = SimpleNamespace(  # type: ignore[assignment]
+        auth=SimpleNamespace(authenticate=AsyncMock()),
+        load_aws_token=AsyncMock(return_value="aws"),
+    )
+
+    def build(_token: str, generation: int) -> Mock:
+        # The new client reports its connection attempt from a CRT thread
+        def start() -> None:
+            callback = (
+                client._on_lifecycle_connection_success
+                if connects
+                else client._on_lifecycle_connection_failure
+            )
+            data = SimpleNamespace(negotiated_settings=None, connack_packet=None)
+            threading.Thread(target=callback, args=(data, generation)).start()
+
+        new.start = Mock(side_effect=start)
+        return new
+
+    monkeypatch.setattr(client, "_build_mqtt_client", build)
+    return client, old, new
+
+
+async def test_renewal_switches_to_new_client_before_stopping_old(
+    hon: FakeHon, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # pylint: disable=protected-access
+    client, old, new = renewal_client(hon, monkeypatch, connects=True)
+    await client._renew()
+    client._api.auth.authenticate.assert_awaited_once()
+    assert client._client is new
+    assert client._generation == 1
+    assert client._connection and client._subscribed
+    assert client._connected_at is not None
+    old.stop.assert_called_once()
+    new.stop.assert_not_called()
+    # A late disconnection of the old client does not touch the new one
+    client._on_lifecycle_disconnection(SimpleNamespace(), 0)
+    assert client._connection
+
+
+async def test_failed_renewal_keeps_old_client(
+    hon: FakeHon, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # pylint: disable=protected-access
+    client, old, new = renewal_client(hon, monkeypatch, connects=False)
+    await client._renew()
+    assert client._client is old
+    assert client._generation == 0
+    assert client._connection and client._subscribed
+    old.stop.assert_not_called()
+    new.stop.assert_called_once()
+    assert client._next_renewal_try > 0
+    assert client._renewal is None
+
+
+def test_renewal_due_after_limit() -> None:
+    # pylint: disable=protected-access
+    client = MQTTClient.__new__(MQTTClient)
+    client._next_renewal_try = 0.0
+    client._connected_at = None
+    assert not client._renewal_due()
+    client._connected_at = mqtt_module.time.time() - mqtt_module.RENEW_AFTER + 60
+    assert not client._renewal_due()
+    client._connected_at = mqtt_module.time.time() - mqtt_module.RENEW_AFTER
+    assert client._renewal_due()
+    client._next_renewal_try = mqtt_module.time.time() + 60
+    assert not client._renewal_due()

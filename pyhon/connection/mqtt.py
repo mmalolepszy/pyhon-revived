@@ -1,6 +1,7 @@
 import asyncio
 import json
 import secrets
+import time
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, Dict
 
@@ -20,6 +21,14 @@ _LOGGER = log.get_logger(__name__)
 # silently: the cloud stops delivering, and pyhon notices only at the next
 # PINGREQ. The awscrt default is 1200 s.
 KEEP_ALIVE_INTERVAL = 60
+# The hOn broker closes every connection 8 h after it was opened. A new
+# connection is opened and subscribed shortly before that, and only then the old
+# one is stopped, so no message is lost at the cut.
+RENEW_AFTER = 7 * 3600 + 50 * 60
+# Each renewal needs a password login; a failed one is retried at most once
+# before the broker cuts the old connection.
+RENEW_RETRY_AFTER = 5 * 60
+CONNECT_TIMEOUT = 30
 
 
 # pylint: disable=too-many-instance-attributes
@@ -34,8 +43,17 @@ class MQTTClient:
         self._subscribed = False
         self._needs_reauth = False
         self._watchdog_task: asyncio.Task[None] | None = None
+        self._subscribe_task: asyncio.Task[None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._closed = False
+        # Lifecycle callbacks of a replaced client must not change the state of
+        # the current one, so every client gets its own generation number.
+        self._generation = 0
+        self._renewal: tuple[int, asyncio.Future[bool]] | None = None
+        self._connected_at: float | None = None
+        self._next_renewal_try = 0.0
+        self._event_ids: dict[str, int] = {}
+        self._offline_since_event: set[str] = set()
 
     @property
     def client(self) -> mqtt5.Client:
@@ -54,20 +72,41 @@ class MQTTClient:
     ) -> None:
         _LOGGER.info("Lifecycle Stopped: %s", str(lifecycle_stopped_data))
 
+    def _resolve_renewal(self, generation: int, connected: bool) -> bool:
+        """Report the result of a renewal client's connection attempt."""
+        renewal = self._renewal
+        if renewal is None or renewal[0] != generation:
+            return False
+        future = renewal[1]
+
+        def resolve() -> None:
+            if not future.done():
+                future.set_result(connected)
+
+        if self._loop is not None and not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(resolve)
+        return True
+
     def _on_lifecycle_connection_success(
         self,
         lifecycle_connect_success_data: mqtt5.LifecycleConnectSuccessData,
+        generation: int = 0,
     ) -> None:
-        self._connection = True
         _LOGGER.info(
             "Lifecycle Connection Success: %s", str(lifecycle_connect_success_data)
         )
+        if self._resolve_renewal(generation, True) or generation != self._generation:
+            return
+        self._connection = True
+        self._connected_at = time.time()
         settings = lifecycle_connect_success_data.negotiated_settings
         if settings is None or not settings.rejoined_session:
             # Resubscribe to all topics after reconnection
             # This is needed because we use a new client_id each time (no session persistence)
-            _LOGGER.info("MQTT connection established, marking as not subscribed")
+            _LOGGER.info("MQTT connection established, subscribing")
             self._subscribed = False
+            if self._loop is not None and not self._loop.is_closed():
+                self._loop.call_soon_threadsafe(self._start_subscribe_task)
         else:
             _LOGGER.info("Rejoined existing session")
 
@@ -82,11 +121,14 @@ class MQTTClient:
     def _on_lifecycle_connection_failure(
         self,
         lifecycle_connection_failure_data: mqtt5.LifecycleConnectFailureData,
+        generation: int = 0,
     ) -> None:
-        self._connection = False
         _LOGGER.info(
             "Lifecycle Connection Failure - %s", str(lifecycle_connection_failure_data)
         )
+        if self._resolve_renewal(generation, False) or generation != self._generation:
+            return
+        self._connection = False
         connack = lifecycle_connection_failure_data.connack_packet
         if connack is not None and connack.reason_code in (
             mqtt5.ConnectReasonCode.NOT_AUTHORIZED,
@@ -105,9 +147,15 @@ class MQTTClient:
     def _on_lifecycle_disconnection(
         self,
         lifecycle_disconnect_data: mqtt5.LifecycleDisconnectData,
+        generation: int = 0,
     ) -> None:
+        if generation != self._generation or self._closed:
+            _LOGGER.info("Lifecycle Disconnection - %s", str(lifecycle_disconnect_data))
+            return
         self._connection = False
-        _LOGGER.info("Lifecycle Disconnection - %s", str(lifecycle_disconnect_data))
+        # Messages sent until the next subscription are lost; the planned 8 h cut
+        # is avoided by renewing the connection, so this one was unexpected.
+        _LOGGER.warning("MQTT connection lost: %s", str(lifecycle_disconnect_data))
 
     def _on_publish_received(self, data: mqtt5.PublishReceivedData) -> None:
         # AWS CRT invokes callbacks on a worker thread. Handle the message on the
@@ -138,11 +186,13 @@ class MQTTClient:
     async def close(self) -> None:
         """Stop reconnects and ignore queued callbacks after unload."""
         self._closed = True
-        if self._watchdog_task:
-            self._watchdog_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self._watchdog_task
-            self._watchdog_task = None
+        for task in (self._watchdog_task, self._subscribe_task):
+            if task:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+        self._watchdog_task = None
+        self._subscribe_task = None
         if self._client:
             self._client.stop()
             self._client = None
@@ -160,11 +210,51 @@ class MQTTClient:
         if not appliances:
             _LOGGER.warning("No appliance for topic %s", topic)
             return
+        mac = appliances[0].mac_address
+        if "appliancestatus" in topic:
+            if not self._check_event_id(appliances[0], payload):
+                return
+            self._offline_since_event.discard(mac)
+        elif "disconnected" in topic:
+            self._offline_since_event.add(mac)
         for appliance in appliances:
             self._update_appliance(appliance, topic, payload)
         if "appliancestatus" in topic and self._cycle_finished(payload):
-            self._hon.cycle_finished(appliances[0].mac_address)
+            self._hon.cycle_finished(mac)
         self._hon.notify()
+
+    def _check_event_id(self, appliance: HonAppliance, payload: Dict[str, Any]) -> bool:
+        """Log missed messages; return False for a duplicate.
+
+        eventId grows by 1 with every status message of an appliance and drops
+        to 0 when the appliance resets it (e.g. after a power cut). parOldVal
+        cannot be used instead: it often differs from the last value sent.
+        """
+        try:
+            event_id = int(payload["eventId"])
+        except (KeyError, TypeError, ValueError):
+            return True
+        mac = appliance.mac_address
+        last = self._event_ids.get(mac)
+        if last is not None and event_id == last:
+            # Both clients deliver it while the connection is being renewed
+            _LOGGER.debug("%s: duplicate message %d", appliance.nick_name, event_id)
+            return False
+        self._event_ids[mac] = event_id
+        if last is not None and event_id > last + 1:
+            # An appliance that was offline could not send its messages, that is
+            # not an error of this connection.
+            log_missed = (
+                _LOGGER.info if mac in self._offline_since_event else _LOGGER.warning
+            )
+            log_missed(
+                "%s: %d MQTT messages missed (eventId %d -> %d)",
+                appliance.nick_name,
+                event_id - last - 1,
+                last,
+                event_id,
+            )
+        return True
 
     @staticmethod
     def _cycle_finished(payload: Dict[str, Any]) -> bool:
@@ -213,6 +303,11 @@ class MQTTClient:
             _LOGGER.info("Discovered %s", appliance.nick_name)
 
     async def _start(self) -> None:
+        # A new generation first, so that stopping the old client cannot touch
+        # the state of the new one.
+        self._generation += 1
+        self._connection = False
+        self._connected_at = None
         if self._client is not None:
             self._client.stop()
         if self._needs_reauth:
@@ -221,11 +316,62 @@ class MQTTClient:
             self._needs_reauth = False
         aws_token = await self._api.load_aws_token()
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, MQTTClient._build_mqtt_client, self, aws_token)
+        self._client = await loop.run_in_executor(
+            None, self._build_mqtt_client, aws_token, self._generation
+        )
         self.client.start()
 
-    def _build_mqtt_client(self, aws_token: str) -> None:
-        self._client = mqtt5_client_builder.websockets_with_custom_authorizer(
+    async def _renew(self) -> None:
+        """Replace the connection before the broker closes it (8 h limit)."""
+        _LOGGER.info("Renewing mqtt connection before the 8 h limit")
+        loop = asyncio.get_running_loop()
+        generation = self._generation + 1
+        connected: asyncio.Future[bool] = loop.create_future()
+        self._renewal = (generation, connected)
+        client: mqtt5.Client | None = None
+        renewed = False
+        try:
+            # The id_token stays valid for 8 h from the password login, and the
+            # broker needs a valid one, so a session refresh is not enough.
+            await self._api.auth.authenticate()
+            aws_token = await self._api.load_aws_token()
+            client = await loop.run_in_executor(
+                None, self._build_mqtt_client, aws_token, generation
+            )
+            client.start()
+            if not await asyncio.wait_for(connected, CONNECT_TIMEOUT):
+                raise ConnectionError("connection refused")
+            if not await loop.run_in_executor(None, self._subscribe_topics, client):
+                raise ConnectionError("subscription failed")
+            old, self._client = self._client, client
+            self._generation = generation
+            self._connection = True
+            self._subscribed = True
+            self._connected_at = time.time()
+            renewed = True
+            if old is not None:
+                old.stop()
+            _LOGGER.info("MQTT connection renewed")
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            self._next_renewal_try = time.time() + RENEW_RETRY_AFTER
+            _LOGGER.warning(
+                "MQTT connection renewal failed, keeping the current one: %r", error
+            )
+        finally:
+            self._renewal = None
+            if client is not None and not renewed:
+                client.stop()
+
+    def _renewal_due(self) -> bool:
+        now = time.time()
+        return (
+            self._connected_at is not None
+            and now - self._connected_at >= RENEW_AFTER
+            and now >= self._next_renewal_try
+        )
+
+    def _build_mqtt_client(self, aws_token: str, generation: int) -> mqtt5.Client:
+        client: mqtt5.Client = mqtt5_client_builder.websockets_with_custom_authorizer(
             endpoint=const.AWS_ENDPOINT,
             auth_authorizer_name=const.AWS_AUTHORIZER,
             auth_authorizer_signature=aws_token,
@@ -233,24 +379,56 @@ class MQTTClient:
             auth_token_value=self._api.auth.id_token,
             client_id=f"{self._mobile_id}_{secrets.token_hex(8)}",
             on_lifecycle_stopped=self._on_lifecycle_stopped,
-            on_lifecycle_connection_success=self._on_lifecycle_connection_success,
+            on_lifecycle_connection_success=lambda data: (
+                self._on_lifecycle_connection_success(data, generation)
+            ),
             on_lifecycle_attempting_connect=self._on_lifecycle_attempting_connect,
-            on_lifecycle_connection_failure=self._on_lifecycle_connection_failure,
-            on_lifecycle_disconnection=self._on_lifecycle_disconnection,
+            on_lifecycle_connection_failure=lambda data: (
+                self._on_lifecycle_connection_failure(data, generation)
+            ),
+            on_lifecycle_disconnection=lambda data: self._on_lifecycle_disconnection(
+                data, generation
+            ),
             on_publish_received=self._on_publish_received,
             enable_metrics_collection=False,
             keep_alive_interval_sec=KEEP_ALIVE_INTERVAL,
         )
+        return client
+
+    def _start_subscribe_task(self) -> asyncio.Task[None]:
+        """Subscribe the current client; one subscription at a time."""
+        if self._subscribe_task is None or self._subscribe_task.done():
+            self._subscribe_task = asyncio.get_running_loop().create_task(
+                self._subscribe_current()
+            )
+        return self._subscribe_task
+
+    async def _subscribe_current(self) -> None:
+        client = self._client
+        if self._closed or self._subscribed or client is None:
+            return
+        # subscribe() blocks until SUBACK, so keep it off the event loop
+        loop = asyncio.get_running_loop()
+        if await loop.run_in_executor(None, self._subscribe_topics, client):
+            if client is self._client:
+                self._subscribed = True
 
     def _subscribe_appliances(self) -> None:
-        try:
-            for topic in self._topics():
-                self._subscribe(topic)
+        if self._subscribe_topics(self._client):
             self._subscribed = True
+
+    def _subscribe_topics(self, client: mqtt5.Client | None) -> bool:
+        try:
+            if client is None:
+                raise AttributeError("Client is not set")
+            for topic in self._topics():
+                self._subscribe(client, topic)
+            return True
         # Any failure (no client yet, timeout, awscrt error) only leaves _subscribed
         # False; the watchdog retries, so log it instead of crashing the caller.
         except Exception as e:  # pylint: disable=broad-exception-caught
             _LOGGER.error("Error subscribing to appliances: %s - %s", repr(e), str(e))
+            return False
 
     def _topics(self) -> list[str]:
         # Zone clones of a multi-zone appliance share the base appliance's topics
@@ -261,11 +439,12 @@ class MQTTClient:
                     topics.append(topic)
         return topics
 
-    def _subscribe(self, topic: str) -> None:
+    @staticmethod
+    def _subscribe(client: mqtt5.Client, topic: str) -> None:
         # A transport error or timeout raises from result() and leaves the client
         # unsubscribed for the watchdog. A refusal is logged and the other topics
         # still go ahead; refused topics are tried again on the next connection.
-        suback = self.client.subscribe(
+        suback = client.subscribe(
             mqtt5.SubscribePacket([mqtt5.Subscription(topic)])
         ).result(10)
         codes = list(suback.reason_codes or [])
@@ -297,7 +476,9 @@ class MQTTClient:
                     await asyncio.sleep(25)
                 elif not self._subscribed:
                     _LOGGER.info("Resubscribing to appliance topics")
-                    self._subscribe_appliances()
+                    await self._start_subscribe_task()
+                elif self._renewal_due():
+                    await self._renew()
             except Exception as error:  # pylint: disable=broad-except
                 # A transient failure inside _start() (token refresh, AWS token
                 # fetch, client build) used to escape and kill this task
