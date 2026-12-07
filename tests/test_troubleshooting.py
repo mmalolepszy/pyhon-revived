@@ -167,6 +167,27 @@ def test_different_display_codes_are_joined() -> None:
     assert conflicting_codes(compact) == {"02": "E05/F31"}
 
 
+def test_codes_without_user_error_code_are_not_joined_to_display_codes() -> None:
+    # TD/hoover 1000: an entry without userErrorCode next to the display code
+    entries = [
+        {"errorCode": "1000", "title": "TROUBLESHOOTING:GENERAL:TD.959.E20000:TITLE"},
+        {
+            "errorCode": "1000",
+            "userErrorCode": "E21",
+            "title": "TROUBLESHOOTING:GENERAL:TD.GENERAL.E21:TITLE",
+        },
+    ]
+    assert [error.code for error in decode_errors("1000", entries)] == ["E21"]
+    assert compact_entries(entries) == [
+        {
+            "errorCode": "1000",
+            "userErrorCode": "E21",
+            "title": "TROUBLESHOOTING:GENERAL:TD.GENERAL.E21:TITLE",
+        }
+    ]
+    assert not conflicting_codes(entries)
+
+
 def test_code_from_title() -> None:
     assert code_from_title("TROUBLESHOOTING:HAIER:WM.959.E4A:TITLE") == "E4A"
     assert code_from_title("TROUBLESHOOTING:GENERAL:WM.GENERAL.E61:TITLE") == "E61"

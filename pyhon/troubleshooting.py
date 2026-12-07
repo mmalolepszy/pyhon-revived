@@ -109,7 +109,10 @@ def _merge(entries: Iterable[Any]) -> Dict[str, Dict[str, Any]]:
     remaining entries stand for different display codes (the series is not in
     the list, e.g. TD ``02`` is ``E05`` or ``F31``), the codes are joined into
     ``userErrorCode`` (``E05/F31``); title and steps are those of the first
-    entry. Merged entries merge to themselves, so the result is stable.
+    entry. If any of them has a ``userErrorCode``, only those are joined: a
+    code from a title or the raw ``errorCode`` is not on any display (TD/hoover
+    ``1000`` is ``E21``, not ``E20000/E21``). Merged entries merge to
+    themselves, so the result is stable.
     """
     by_key: Dict[str, Dict[str, Dict[str, Any]]] = {}
     for entry in entries:
@@ -125,23 +128,24 @@ def _merge(entries: Iterable[Any]) -> Dict[str, Dict[str, Any]]:
             entry.get("userErrorCode") and not kept.get("userErrorCode")
         ):
             by_title[title] = entry
-    result: Dict[str, Dict[str, Any]] = {}
-    for key, by_title in by_key.items():
-        picked = list(by_title.values())
-        codes: List[str] = []
-        for entry in picked:
-            for code in _display_code(entry, key).split("/"):
-                if code not in codes:
-                    codes.append(code)
-        merged = dict(picked[0])
-        if len(codes) > 1:
-            merged["userErrorCode"] = "/".join(codes)
-        result[key] = merged
-    return result
+    return {
+        key: _join(key, list(by_title.values())) for key, by_title in by_key.items()
+    }
 
 
-def _index(entries: Iterable[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
-    return _merge(entries)
+def _join(key: str, picked: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """The first entry, with the display codes of all of them joined."""
+    if with_code := [entry for entry in picked if entry.get("userErrorCode")]:
+        picked = with_code
+    codes: List[str] = []
+    for entry in picked:
+        for code in _display_code(entry, key).split("/"):
+            if code not in codes:
+                codes.append(code)
+    merged = dict(picked[0])
+    if len(codes) > 1:
+        merged["userErrorCode"] = "/".join(codes)
+    return merged
 
 
 def _make_error(raw: str, entry: Optional[Dict[str, Any]]) -> HonError:
@@ -172,7 +176,7 @@ def decode_errors(raw: Any, entries: Iterable[Dict[str, Any]]) -> List[HonError]
     value = str(raw if raw is not None else "").strip().lower()
     if _is_no_error(value):
         return []
-    index = _index(entries)
+    index = _merge(entries)
     if value in index:
         return [_make_error(value, index[value])]
     if value.isdigit() and value.zfill(2) in index and len(value) <= 2:
