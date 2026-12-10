@@ -135,6 +135,12 @@ class HonCommand:
             self._parameters[name] = HonParameterProgram(name, self, "custom")
 
     async def send(self, only_mandatory: bool = False) -> bool:
+        """Send the command.
+
+        ``True`` means only that the hOn cloud accepted the command, not that the
+        appliance ran it. The appliance may ignore it (e.g. a program it doesn't
+        have); only a change of its state (e.g. ``machMode``) confirms it.
+        """
         grouped_params = (
             self.mandatory_parameter_groups if only_mandatory else self.parameter_groups
         )
