@@ -155,31 +155,57 @@ class HonCommandLoader:
 
     def _set_last_category(
         self, command: HonCommand, name: str, parameters: Dict[str, Any]
-    ) -> HonCommand:
-        """Set category to last state"""
+    ) -> Optional[HonCommand]:
+        """Set category to last state, None if the last program is unknown"""
         if command.categories:
             if program := parameters.pop("program", None):
-                command.category = self._clean_name(program)
+                category = self._clean_name(program)
             elif category := parameters.pop("category", None):
-                command.category = category
+                pass
+            elif self._is_other_program(command, parameters):
+                # Program not in the history, but not this one either
+                return None
             else:
                 return command
+            if category not in command.categories:
+                # Unknown program: don't copy its parameters into another one
+                return None
+            # command.category = ... would write to the appliance's command dict,
+            # which load_commands replaces with this one afterwards.
+            self.commands[name] = command.categories[category]
             return self.commands[name]
         return command
+
+    @staticmethod
+    def _is_other_program(command: HonCommand, parameters: Dict[str, Any]) -> bool:
+        """Check if the parameters have the code of another program"""
+        if (code := parameters.get("prCode")) is None:
+            return False
+        if (pr_code := command.parameters.get("prCode")) is None:
+            return False
+        return str(code) != str(pr_code.value)
 
     def _recover_last_command_states(self) -> None:
         """Set commands to last state"""
         for name, command in self.commands.items():
             if (last_index := self._get_last_command_index(name)) is None:
                 continue
-            last_command = self._command_history[last_index]
-            parameters = last_command.get("command", {}).get("parameters", {})
-            command = self._set_last_category(command, name, parameters)
-            for key, data in command.settings.items():
-                if parameters.get(key) is None:
+            last_command = self._command_history[last_index].get("command", {})
+            parameters: Dict[str, Any] = dict(last_command.get("parameters", {}))
+            # History entries have the program in programName, not in the parameters.
+            # Commands without programs have only the "_" category.
+            if "program" not in parameters and "category" not in parameters:
+                program_name = last_command.get("programName")
+                if program_name and "_" not in command.categories:
+                    parameters["program"] = program_name
+            last = self._set_last_category(command, name, parameters)
+            if last is None:
+                continue
+            for key, data in last.settings.items():
+                if (value := parameters.get(key)) is None:
                     continue
                 with suppress(ValueError):
-                    data.value = parameters.get(key)
+                    data.value = value
 
     def _add_favourites(self) -> None:
         """Patch program categories with favourites"""
