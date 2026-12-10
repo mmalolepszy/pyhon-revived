@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import json
 import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -79,10 +80,25 @@ class HonAuth:
         output += (
             f"ERROR - {response.status} - {redact_url(response.request_info.url)}\n"
         )
-        output += f"{15 * '='} Response {15 * '='}\n{await response.text()}\n{40 * '='}"
+        text = await response.text()
+        output += f"{15 * '='} Response {15 * '='}\n{text}\n{40 * '='}"
         _LOGGER.error(output)
         if fail:
-            raise exceptions.HonAuthenticationError("Can't login")
+            raise self._login_error(response.status, text)
+
+    @staticmethod
+    def _login_error(status: int, text: str) -> exceptions.HonAuthenticationError:
+        if status == 429 or status >= 500:
+            return exceptions.HonConnectionError(f"hOn answered {status}")
+        try:
+            code = json.loads(text).get("code", "")
+        except (ValueError, AttributeError):
+            code = ""
+        if status == 401 and code == "AUTH-INV-PARAM":
+            return exceptions.HonInvalidCredentialsError("Invalid email or password")
+        return exceptions.HonAuthenticationError(
+            f"Can't login: {status} {code}".rstrip()
+        )
 
     @staticmethod
     def _generate_pkce_pair() -> Tuple[str, str]:
@@ -141,10 +157,14 @@ class HonAuth:
         """
         self.clear()
         code_verifier, code_challenge = self._generate_pkce_pair()
-        if not (session_id := await self._get_session_id(code_challenge)):
-            raise exceptions.HonAuthenticationError("Can't get session id")
-        if not await self._get_tokens(session_id, code_verifier):
-            raise exceptions.HonAuthenticationError("Can't get api token")
+        try:
+            if not (session_id := await self._get_session_id(code_challenge)):
+                raise exceptions.HonAuthenticationError("Can't get session id")
+            if not await self._get_tokens(session_id, code_verifier):
+                raise exceptions.HonAuthenticationError("Can't get api token")
+        except (aiohttp.ClientError, TimeoutError) as error:
+            # aiohttp messages can carry the /ciam/authorize URL with the password
+            raise exceptions.HonConnectionError(type(error).__name__) from None
         self._session_id = session_id
         self._code_verifier = code_verifier
         self._expires = datetime.utcnow()
