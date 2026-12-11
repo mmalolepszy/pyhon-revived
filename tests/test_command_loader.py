@@ -108,6 +108,18 @@ async def test_other_program_without_name_is_not_copied(tmp_path: Path) -> None:
     assert appliance.settings["startProgram.delayTime"].value == 0
 
 
+@pytest.mark.parametrize("name", ["RAPID_49", "PREWASH"])
+async def test_program_with_another_program_code_is_not_restored(
+    tmp_path: Path, name: str
+) -> None:
+    # Written by the bug: the program's name, but UNIVERSAL's code
+    last = history(f"PROGRAMS.DW.{name}", {"prCode": "5", "delayTime": "120"})
+    appliance = await load(tmp_path, last)
+    assert appliance.settings["startProgram.program"].value == name.lower()
+    assert sent_pr_code(appliance) == PROGRAMS[name]
+    assert appliance.settings["startProgram.delayTime"].value == 0
+
+
 @pytest.mark.parametrize(
     "parameters", [{"delayTime": "120"}, {"prCode": "30", "delayTime": "120"}]
 )

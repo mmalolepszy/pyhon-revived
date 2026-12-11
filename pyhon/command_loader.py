@@ -162,9 +162,6 @@ class HonCommandLoader:
                 category = self._clean_name(program)
             elif category := parameters.pop("category", None):
                 pass
-            elif self._is_other_program(command, parameters):
-                # Program not in the history, but not this one either
-                return None
             else:
                 return command
             if category not in command.categories:
@@ -199,7 +196,9 @@ class HonCommandLoader:
                 if program_name and "_" not in command.categories:
                     parameters["program"] = program_name
             last = self._set_last_category(command, name, parameters)
-            if last is None:
+            # An entry with another program's code would make this one start that
+            # program, e.g. entries written before this fix with the wrong prCode.
+            if last is None or self._is_other_program(last, parameters):
                 continue
             for key, data in last.settings.items():
                 if (value := parameters.get(key)) is None:
