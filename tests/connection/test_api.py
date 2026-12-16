@@ -7,7 +7,7 @@ import pytest
 from pyhon.connection.api import HonAPI
 
 
-class FakeHandler:
+class FakeHandler:  # pylint: disable=too-few-public-methods
     def __init__(self, result: Any) -> None:
         self.result = result
 
