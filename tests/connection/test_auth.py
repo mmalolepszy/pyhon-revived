@@ -1,6 +1,7 @@
 import asyncio
 import json
 from collections.abc import AsyncGenerator
+from datetime import datetime, timedelta
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
@@ -113,6 +114,8 @@ class LoginRequest:
     def __init__(self) -> None:
         self.called_urls: list[tuple[int, str]] = []
         self.logins = 0
+        self.token_calls = 0
+        self.offline = False
         self.active = 0
         self.max_active = 0
 
@@ -131,7 +134,11 @@ class LoginRequest:
         return self._answer({"session_id": "session"})
 
     def post(self, *_args: Any, **_kwargs: Any) -> Any:
-        return self._answer({"tokens": {"cognito_token": "c", "id_token": "i"}})
+        if self.offline:
+            raise aiohttp.ClientConnectionError("offline")
+        self.token_calls += 1
+        tokens = {"cognito_token": "c", "id_token": f"i{self.token_calls}"}
+        return self._answer({"tokens": tokens})
 
 
 def make_logged_out_auth() -> tuple[HonAuth, LoginRequest]:
@@ -146,7 +153,7 @@ async def test_parallel_requests_log_in_once() -> None:
     async with asyncio.timeout(1):  # a deadlock fails instead of hanging
         await asyncio.gather(*(auth.ensure_authenticated() for _ in range(3)))
     assert request.logins == 1
-    assert auth.id_token == "i"
+    assert auth.id_token == "i1"
 
 
 async def test_logged_in_auth_does_not_log_in_again() -> None:
@@ -168,3 +175,54 @@ async def test_refresh_without_session_logs_in() -> None:
     async with asyncio.timeout(1):  # a deadlock fails instead of hanging
         assert await auth.refresh()
     assert request.logins == 1
+
+
+async def logged_in_auth(age_hours: float) -> tuple[HonAuth, LoginRequest]:
+    auth, request = make_logged_out_auth()
+    await auth.authenticate()
+    auth._expires = datetime.utcnow() - timedelta(hours=age_hours)  # pylint: disable=protected-access
+    return auth, request
+
+
+async def test_expiring_token_is_refreshed_once_for_parallel_requests() -> None:
+    auth, request = await logged_in_auth(7.5)
+    async with asyncio.timeout(1):
+        await asyncio.gather(auth.ensure_authenticated(), auth.ensure_authenticated())
+    assert (request.logins, request.token_calls) == (1, 2)
+    assert auth.id_token == "i2"
+
+
+async def test_rejected_token_is_refreshed_once_for_parallel_requests() -> None:
+    auth, request = await logged_in_auth(1)
+    async with asyncio.timeout(1):
+        await asyncio.gather(
+            auth.ensure_authenticated("i1"), auth.ensure_authenticated("i1")
+        )
+    assert (request.logins, request.token_calls) == (1, 2)
+
+
+async def test_valid_token_is_kept_when_refresh_cannot_reach_hon() -> None:
+    auth, request = await logged_in_auth(7.5)
+    request.offline = True
+    await auth.ensure_authenticated()
+    assert (auth.cognito_token, auth.id_token) == ("c", "i1")
+
+
+async def test_expired_token_is_not_kept_when_refresh_cannot_reach_hon() -> None:
+    auth, request = await logged_in_auth(8.5)
+    request.offline = True
+    with pytest.raises(HonConnectionError):
+        await auth.ensure_authenticated()
+
+
+async def test_rejected_token_is_not_kept_when_refresh_cannot_reach_hon() -> None:
+    auth, request = await logged_in_auth(1)
+    request.offline = True
+    with pytest.raises(HonConnectionError):
+        await auth.ensure_authenticated("i1")
+
+
+async def test_refresh_raises_on_invalid_credentials() -> None:
+    auth = make_auth(FakeResponse(401, {"code": "AUTH-INV-PARAM"}))
+    with pytest.raises(HonInvalidCredentialsError):
+        await auth.refresh()

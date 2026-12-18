@@ -3,7 +3,7 @@ import base64
 import hashlib
 import json
 import secrets
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Tuple
 
@@ -149,11 +149,20 @@ class HonAuth:
                 return False
         return True
 
-    async def ensure_authenticated(self) -> None:
-        """Log in, unless a parallel request has already done it."""
+    async def ensure_authenticated(self, rejected_id_token: str = "") -> None:
+        """Make the tokens usable for the next request.
+
+        Log in without tokens; refresh the tokens hOn rejected or that expire
+        soon. Checked under the lock, so a parallel request doing the same
+        makes it a no-op.
+        """
         async with self._lock:
             if not (self.cognito_token and self.id_token):
                 await self._authenticate()
+            elif rejected_id_token and rejected_id_token == self.id_token:
+                await self._refresh()
+            elif self.token_expires_soon:
+                await self._refresh_expiring()
 
     async def authenticate(self) -> None:
         """Log in with email and password, even with valid tokens."""
@@ -191,22 +200,39 @@ class HonAuth:
         still work at least 24h after login). Try that cheap path first, and
         only fall back to a full credentials-based ``authenticate()`` once the
         cached session has actually expired or none is cached yet.
+
+        Raises the login errors; always returns True (kept for older callers).
         """
         async with self._lock:
             if refresh_token:
                 self._auth.refresh_token = refresh_token
-            if self._session_id and self._code_verifier:
-                try:
-                    if await self._get_tokens(self._session_id, self._code_verifier):
-                        self._expires = datetime.utcnow()
-                        return True
-                except exceptions.HonAuthenticationError:
-                    pass
-            try:
-                await self._authenticate()
-            except exceptions.HonAuthenticationError:
-                return False
+            await self._refresh()
             return True
+
+    async def _refresh(self) -> None:
+        if self._session_id and self._code_verifier:
+            try:
+                if await self._get_tokens(self._session_id, self._code_verifier):
+                    self._expires = datetime.utcnow()
+                    return
+            except exceptions.HonConnectionError:
+                raise
+            except exceptions.HonAuthenticationError:
+                pass  # the session has expired, log in with the password
+            except (aiohttp.ClientError, TimeoutError) as error:
+                raise exceptions.HonConnectionError(type(error).__name__) from None
+        await self._authenticate()
+
+    async def _refresh_expiring(self) -> None:
+        """Refresh; if hOn is unreachable, keep the tokens while still valid."""
+        saved = replace(self._auth), self._session_id, self._code_verifier
+        try:
+            await self._refresh()
+        except exceptions.HonConnectionError as error:
+            if self.token_is_expired:
+                raise
+            _LOGGER.warning("Can't refresh the hOn token, using the old one: %s", error)
+            self._auth, self._session_id, self._code_verifier = saved
 
     def clear(self) -> None:
         self._session.cookie_jar.clear_domain(const.API_URL.rsplit("/", maxsplit=1)[-1])

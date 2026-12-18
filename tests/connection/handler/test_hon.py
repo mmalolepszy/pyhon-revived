@@ -25,52 +25,54 @@ class FakeResponse:
 
 class FakeAuth:
     cognito_token = "cognito"
-    id_token = "id"
     refresh_token = "refresh"
 
     def __init__(self, events: list[str], expires_soon: bool = False) -> None:
         self.events = events
         self.token_expires_soon = expires_soon
-        self.token_is_expired = False
+        self.id_token = "id-1"
 
-    async def refresh(self, _refresh_token: str) -> bool:
-        self.events.append("refresh")
-        self.token_expires_soon = False
-        return True
+    def new_token(self) -> None:
+        self.id_token = f"id-{int(self.id_token[3:]) + 1}"
 
-    async def authenticate(self) -> None:
-        self.events.append("authenticate")
-
-    async def ensure_authenticated(self) -> None:
-        pass
+    async def ensure_authenticated(self, rejected_id_token: str = "") -> None:
+        if rejected_id_token == self.id_token or self.token_expires_soon:
+            self.events.append("refresh")
+            self.new_token()
+            self.token_expires_soon = False
 
 
 def make_handler(
-    statuses: list[int], body: str = "{}", expires_soon: bool = False
+    responses: list[int | Exception],
+    body: str = "{}",
+    expires_soon: bool = False,
+    refreshed_elsewhere: bool = False,
 ) -> tuple[HonConnectionHandler, list[str]]:
+    """``refreshed_elsewhere``: another request refreshes during the first one."""
     events: list[str] = []
-    responses = list(statuses)
+    responses = list(responses)
 
     @asynccontextmanager
-    async def fake_get(_url: str, **_kwargs: Any) -> AsyncGenerator[FakeResponse]:
-        status = responses.pop(0)
-        events.append(f"request {status}")
+    async def fake_get(_url: str, **kwargs: Any) -> AsyncGenerator[FakeResponse]:
+        response = responses.pop(0)
+        if isinstance(response, Exception):
+            events.append(f"request {type(response).__name__}")
+            raise response
+        events.append(f"request {response} {kwargs['headers']['id-token']}")
+        if refreshed_elsewhere and len(events) == 1:
+            auth.new_token()
         try:
-            yield FakeResponse(status, body)
+            yield FakeResponse(response, body)
         finally:
-            events.append(f"close {status}")
-
-    async def fake_create() -> HonConnectionHandler:
-        events.append("create")
-        return handler
+            events.append(f"close {response}")
 
     handler = HonConnectionHandler(
         "user@example.test",
         "password",
         session=SimpleNamespace(get=fake_get),  # type: ignore[arg-type]
     )
-    handler._auth = FakeAuth(events, expires_soon)  # type: ignore[assignment]  # pylint: disable=protected-access
-    handler.create = fake_create  # type: ignore[method-assign]
+    auth = FakeAuth(events, expires_soon)
+    handler._auth = auth  # type: ignore[assignment]  # pylint: disable=protected-access
     return handler, events
 
 
@@ -86,51 +88,55 @@ def steps(events: list[str]) -> list[str]:
 async def test_success_needs_one_request() -> None:
     handler, events = make_handler([200])
     assert await get_status(handler) == 200
-    assert events == ["request 200", "close 200"]
+    assert events == ["request 200 id-1", "close 200"]
 
 
 async def test_refresh_token_after_unauthorized() -> None:
     handler, events = make_handler([401, 200])
     assert await get_status(handler) == 200
-    assert steps(events) == ["request 401", "refresh", "request 200"]
+    assert steps(events) == ["request 401 id-1", "refresh", "request 200 id-2"]
 
 
-async def test_recreate_after_second_unauthorized() -> None:
-    handler, events = make_handler([401, 403, 200])
+async def test_no_refresh_when_token_changed_during_request() -> None:
+    handler, events = make_handler([401, 200], refreshed_elsewhere=True)
     assert await get_status(handler) == 200
-    assert steps(events) == [
-        "request 401",
-        "refresh",
-        "request 403",
-        "create",
-        "request 200",
-    ]
+    assert steps(events) == ["request 401 id-1", "request 200 id-2"]
 
 
-async def test_login_failure_after_three_unauthorized() -> None:
-    handler, events = make_handler([401, 401, 401])
+async def test_login_failure_after_two_unauthorized() -> None:
+    handler, events = make_handler([401, 403])
     with pytest.raises(HonAuthenticationError, match="Login failure"):
         await get_status(handler)
-    assert events.count("request 401") == 3
+    assert steps(events) == ["request 401 id-1", "refresh", "request 403 id-2"]
 
 
-async def test_refresh_when_token_expires_soon() -> None:
-    handler, events = make_handler([200, 200], expires_soon=True)
+async def test_refresh_before_sending_when_token_expires_soon() -> None:
+    handler, events = make_handler([200], expires_soon=True)
     assert await get_status(handler) == 200
-    assert steps(events) == ["request 200", "refresh", "request 200"]
+    assert steps(events) == ["refresh", "request 200 id-2"]
+
+
+async def test_server_error_is_not_retried() -> None:
+    handler, events = make_handler([500])
+    assert await get_status(handler) == 500
+    assert steps(events) == ["request 500 id-1"]
+
+
+async def test_timeout_is_not_retried() -> None:
+    handler, events = make_handler([TimeoutError()])
+    with pytest.raises(TimeoutError):
+        await get_status(handler)
+    assert steps(events) == ["request TimeoutError"]
 
 
 async def test_response_closed_before_retry() -> None:
-    handler, events = make_handler([401, 403, 200])
+    handler, events = make_handler([401, 200])
     await get_status(handler)
     assert events == [
-        "request 401",
+        "request 401 id-1",
         "close 401",
         "refresh",
-        "request 403",
-        "close 403",
-        "create",
-        "request 200",
+        "request 200 id-2",
         "close 200",
     ]
 

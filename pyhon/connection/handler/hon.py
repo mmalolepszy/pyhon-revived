@@ -56,8 +56,10 @@ class HonConnectionHandler(ConnectionHandler):
         )
         return self
 
-    async def _check_headers(self, headers: Dict[str, str]) -> Dict[str, str]:
-        await self.auth.ensure_authenticated()
+    async def _check_headers(
+        self, headers: Dict[str, str], rejected_id_token: str = ""
+    ) -> Dict[str, str]:
+        await self.auth.ensure_authenticated(rejected_id_token)
         self._refresh_token = self.auth.refresh_token
         headers["cognito-token"] = self.auth.cognito_token
         headers["id-token"] = self.auth.id_token
@@ -67,43 +69,36 @@ class HonConnectionHandler(ConnectionHandler):
     async def _intercept(
         self, method: Callback, url: str | URL, *args: Any, **kwargs: Any
     ) -> AsyncGenerator[aiohttp.ClientResponse]:
-        for attempt in range(3):
-            kwargs["headers"] = await self._check_headers(kwargs.get("headers", {}))
+        # Sent at most twice, and only after 401/403: a command must not run
+        # twice, and after a timeout or 5xx it is unknown whether it arrived.
+        rejected_id_token = ""
+        for attempt in range(2):
+            headers = await self._check_headers(
+                kwargs.get("headers", {}), rejected_id_token
+            )
+            kwargs["headers"] = headers
             async with method(url, *args, **kwargs) as response:
-                needs_retry = response.status in (401, 403) or (
-                    (self.auth.token_expires_soon and attempt == 0)
-                    or (self.auth.token_is_expired and attempt == 1)
-                )
-                if not needs_retry:
-                    try:
-                        await response.json()
-                    except json.JSONDecodeError as exc:
-                        _LOGGER.warning(
-                            "%s - JsonDecodeError %s - %s",
-                            response.request_info.url,
-                            response.status,
-                            await response.text(),
-                        )
-                        raise HonAuthenticationError("Decode Error") from exc
-                    yield response
-                    return
-                if attempt == 1:
-                    _LOGGER.info(
+                if response.status in (401, 403):
+                    log = _LOGGER.info if attempt == 0 else _LOGGER.error
+                    log(
                         "%s - Error %s - %s",
                         response.request_info.url,
                         response.status,
                         await response.text(),
                     )
-                elif attempt == 2:
-                    _LOGGER.error(
-                        "%s - Error %s - %s",
-                        response.request_info.url,
-                        response.status,
-                        await response.text(),
-                    )
+                    if attempt == 0:
+                        rejected_id_token = headers["id-token"]
+                        continue
                     raise HonAuthenticationError("Login failure")
-            if attempt == 0:
-                _LOGGER.info("Try refreshing token...")
-                await self.auth.refresh(self._refresh_token)
-            else:
-                await self.create()
+                try:
+                    await response.json()
+                except json.JSONDecodeError as exc:
+                    _LOGGER.warning(
+                        "%s - JsonDecodeError %s - %s",
+                        response.request_info.url,
+                        response.status,
+                        await response.text(),
+                    )
+                    raise HonAuthenticationError("Decode Error") from exc
+                yield response
+                return
