@@ -17,6 +17,9 @@ class ConnectionHandler:
         "user-agent": const.USER_AGENT,
         "Content-Type": "application/json",
     }
+    # Per request, not per session: Home Assistant passes its shared session.
+    # Commands of one appliance are up to 0.9 MB, sent uncompressed.
+    _TIMEOUT = aiohttp.ClientTimeout(total=120, sock_connect=30)
 
     def __init__(self, session: Optional[aiohttp.ClientSession] = None) -> None:
         self._create_session: bool = session is None
@@ -59,6 +62,7 @@ class ConnectionHandler:
             raise exceptions.NoSessionException()
         response: aiohttp.ClientResponse
         args = self._session.get, *args
+        kwargs.setdefault("timeout", self._TIMEOUT)
         async with self._intercept(*args, **kwargs) as response:
             yield response
 
@@ -70,6 +74,7 @@ class ConnectionHandler:
             raise exceptions.NoSessionException()
         response: aiohttp.ClientResponse
         args = self._session.post, *args
+        kwargs.setdefault("timeout", self._TIMEOUT)
         async with self._intercept(*args, **kwargs) as response:
             yield response
 

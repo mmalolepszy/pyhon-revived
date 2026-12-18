@@ -15,6 +15,7 @@ _LOGGER = log.get_logger(__name__)
 
 class HonAuthConnectionHandler(ConnectionHandler):
     _HEADERS = {"user-agent": const.USER_AGENT, "x-api-key": const.API_KEY}
+    _TIMEOUT = aiohttp.ClientTimeout(total=30)
 
     def __init__(self, session: Optional[aiohttp.ClientSession] = None) -> None:
         super().__init__(session)
