@@ -79,8 +79,8 @@ class HonConnectionHandler(ConnectionHandler):
             kwargs["headers"] = headers
             async with method(url, *args, **kwargs) as response:
                 if response.status in (401, 403):
-                    log = _LOGGER.info if attempt == 0 else _LOGGER.error
-                    log(
+                    log_rejection = _LOGGER.info if attempt == 0 else _LOGGER.error
+                    log_rejection(
                         "%s - Error %s - %s",
                         response.request_info.url,
                         response.status,
