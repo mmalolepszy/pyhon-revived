@@ -12,6 +12,7 @@ from pyhon.appliance import HonAppliance
 from pyhon.connection.auth import HonAuth
 from pyhon.connection.handler.anonym import HonAnonymousConnectionHandler
 from pyhon.connection.handler.hon import HonConnectionHandler
+from pyhon.helper import warn_refresh_token
 
 _LOGGER = log.get_logger(__name__)
 
@@ -27,12 +28,12 @@ class HonAPI:
         refresh_token: str = "",
         session: Optional[ClientSession] = None,
     ) -> None:
+        warn_refresh_token(refresh_token)
         super().__init__()
         self._email: str = email
         self._password: str = password
         self._anonymous: bool = anonymous
         self._mobile_id: str = mobile_id
-        self._refresh_token: str = refresh_token
         self._hon_handler: Optional[HonConnectionHandler] = None
         self._hon_anonymous_handler: Optional[HonAnonymousConnectionHandler] = None
         self._session: Optional[ClientSession] = session
@@ -76,7 +77,6 @@ class HonAPI:
                 self._password,
                 session=self._session,
                 mobile_id=self._mobile_id,
-                refresh_token=self._refresh_token,
             ).create()
         return self
 

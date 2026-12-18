@@ -9,6 +9,7 @@ from pyhon.connection.api import HonAPI
 from pyhon.connection.api import TestAPI
 from pyhon.connection.mqtt import MQTTClient
 from pyhon.maintenance import MaintenanceRefresher
+from pyhon.helper import warn_refresh_token
 from pyhon.exceptions import NoAuthenticationException
 from pyhon import log
 
@@ -26,6 +27,7 @@ class Hon:
         refresh_token: str = "",
         test_data_path: Optional[Path] = None,
     ):
+        warn_refresh_token(refresh_token)
         self._email: Optional[str] = email
         log.register_value(email or "", "<email>")
         log.register_value(mobile_id, "<mobile_id>")
@@ -35,7 +37,6 @@ class Hon:
         self._api: Optional[HonAPI] = None
         self._test_data_path: Path = test_data_path or Path().cwd()
         self._mobile_id: str = mobile_id
-        self._refresh_token: str = refresh_token
         self._mqtt_client: MQTTClient | None = None
         self._maintenance: MaintenanceRefresher | None = None
         self._notify_function: Optional[Callable[[Any], None]] = None
@@ -75,7 +76,6 @@ class Hon:
             self.password,
             session=self._session,
             mobile_id=self._mobile_id,
-            refresh_token=self._refresh_token,
         ).create()
         await self.setup()
         return self

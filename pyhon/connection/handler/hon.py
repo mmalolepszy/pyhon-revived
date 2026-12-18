@@ -11,6 +11,7 @@ from pyhon.connection.auth import HonAuth
 from pyhon.connection.device import HonDevice
 from pyhon.connection.handler.base import ConnectionHandler
 from pyhon.exceptions import HonAuthenticationError, NoAuthenticationException
+from pyhon.helper import warn_refresh_token
 from pyhon.typedefs import Callback
 
 _LOGGER = log.get_logger(__name__)
@@ -25,11 +26,11 @@ class HonConnectionHandler(ConnectionHandler):
         mobile_id: str = "",
         refresh_token: str = "",
     ) -> None:
+        warn_refresh_token(refresh_token)
         super().__init__(session=session)
         self._device: HonDevice = HonDevice(mobile_id)
         self._email: str = email
         self._password: str = password
-        self._refresh_token: str = refresh_token
         if not self._email:
             raise HonAuthenticationError("An email address must be specified")
         if not self._password:
@@ -60,7 +61,6 @@ class HonConnectionHandler(ConnectionHandler):
         self, headers: Dict[str, str], rejected_id_token: str = ""
     ) -> Dict[str, str]:
         await self.auth.ensure_authenticated(rejected_id_token)
-        self._refresh_token = self.auth.refresh_token
         headers["cognito-token"] = self.auth.cognito_token
         headers["id-token"] = self.auth.id_token
         return self._HEADERS | headers

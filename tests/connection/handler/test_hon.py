@@ -25,7 +25,6 @@ class FakeResponse:
 
 class FakeAuth:
     cognito_token = "cognito"
-    refresh_token = "refresh"
 
     def __init__(self, events: list[str]) -> None:
         self.events = events

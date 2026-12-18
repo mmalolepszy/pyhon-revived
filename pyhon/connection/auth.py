@@ -13,7 +13,7 @@ from aiohttp import ClientResponse
 from pyhon import const, exceptions, log
 from pyhon.connection.device import HonDevice
 from pyhon.connection.handler.auth import HonAuthConnectionHandler
-from pyhon.helper import redact_url
+from pyhon.helper import redact_url, warn_refresh_token
 
 _LOGGER = log.get_logger(__name__)
 
@@ -185,16 +185,14 @@ class HonAuth:
         self._auth = auth
         self._logged_in_at = time.monotonic()
 
-    async def refresh(
-        self,
-        refresh_token: str = "",  # pylint: disable=unused-argument
-    ) -> bool:
+    async def refresh(self, refresh_token: str = "") -> bool:
         """Log in with email and password.
 
         Replaying the CIAM session gave a new cognito_token but the same
         id_token, so it didn't extend the login. Raises the login errors;
         always returns True (kept for older callers).
         """
+        warn_refresh_token(refresh_token)
         await self.authenticate()
         return True
 

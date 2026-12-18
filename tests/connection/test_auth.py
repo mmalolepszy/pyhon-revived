@@ -235,3 +235,11 @@ async def test_refresh_raises_on_invalid_credentials() -> None:
     auth = make_auth(FakeResponse(401, {"code": "AUTH-INV-PARAM"}))
     with pytest.raises(HonInvalidCredentialsError):
         await auth.refresh()
+
+
+async def test_refresh_with_refresh_token_is_deprecated() -> None:
+    auth, request = make_logged_out_auth()
+    with pytest.warns(DeprecationWarning, match="refresh_token") as record:
+        await auth.refresh("token")
+    assert record[0].filename == __file__
+    assert request.logins == 1
