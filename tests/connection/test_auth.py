@@ -1,7 +1,7 @@
 import asyncio
 import json
+import time
 from collections.abc import AsyncGenerator
-from datetime import datetime, timedelta
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
@@ -170,56 +170,65 @@ async def test_login_and_refresh_do_not_overlap() -> None:
     assert request.max_active == 1
 
 
-async def test_refresh_without_session_logs_in() -> None:
-    auth, request = make_logged_out_auth()
-    async with asyncio.timeout(1):  # a deadlock fails instead of hanging
-        assert await auth.refresh()
-    assert request.logins == 1
-
-
-async def logged_in_auth(age_hours: float) -> tuple[HonAuth, LoginRequest]:
+async def test_refresh_logs_in() -> None:
     auth, request = make_logged_out_auth()
     await auth.authenticate()
-    auth._expires = datetime.utcnow() - timedelta(hours=age_hours)  # pylint: disable=protected-access
-    return auth, request
-
-
-async def test_expiring_token_is_refreshed_once_for_parallel_requests() -> None:
-    auth, request = await logged_in_auth(7.5)
-    async with asyncio.timeout(1):
-        await asyncio.gather(auth.ensure_authenticated(), auth.ensure_authenticated())
-    assert (request.logins, request.token_calls) == (1, 2)
+    async with asyncio.timeout(1):  # a deadlock fails instead of hanging
+        assert await auth.refresh()
+    assert request.logins == 2
     assert auth.id_token == "i2"
 
 
-async def test_rejected_token_is_refreshed_once_for_parallel_requests() -> None:
-    auth, request = await logged_in_auth(1)
+async def logged_in_auth(age_minutes: float) -> tuple[HonAuth, LoginRequest]:
+    auth, request = make_logged_out_auth()
+    await auth.authenticate()
+    auth._logged_in_at = time.monotonic() - age_minutes * 60  # pylint: disable=protected-access
+    return auth, request
+
+
+async def test_rejected_token_logs_in_once_for_parallel_requests() -> None:
+    auth, request = await logged_in_auth(10)
     async with asyncio.timeout(1):
         await asyncio.gather(
             auth.ensure_authenticated("i1"), auth.ensure_authenticated("i1")
         )
-    assert (request.logins, request.token_calls) == (1, 2)
+    assert request.logins == 2
+    assert auth.id_token == "i2"
 
 
-async def test_valid_token_is_kept_when_refresh_cannot_reach_hon() -> None:
-    auth, request = await logged_in_auth(7.5)
-    request.offline = True
-    await auth.ensure_authenticated()
-    assert (auth.cognito_token, auth.id_token) == ("c", "i1")
+async def test_old_token_rejected_by_hon_does_not_log_in() -> None:
+    auth, request = await logged_in_auth(10)
+    await auth.ensure_authenticated("i0")
+    assert request.logins == 1
 
 
-async def test_expired_token_is_not_kept_when_refresh_cannot_reach_hon() -> None:
-    auth, request = await logged_in_auth(8.5)
-    request.offline = True
-    with pytest.raises(HonConnectionError):
-        await auth.ensure_authenticated()
+async def test_rejected_new_token_does_not_log_in() -> None:
+    auth, request = await logged_in_auth(4)
+    with pytest.raises(HonAuthenticationError, match="rejected a new token"):
+        await auth.ensure_authenticated("i1")
+    assert request.logins == 1
 
 
-async def test_rejected_token_is_not_kept_when_refresh_cannot_reach_hon() -> None:
-    auth, request = await logged_in_auth(1)
+async def test_old_tokens_are_kept_when_login_fails() -> None:
+    auth, request = await logged_in_auth(10)
     request.offline = True
     with pytest.raises(HonConnectionError):
         await auth.ensure_authenticated("i1")
+    assert (auth.cognito_token, auth.id_token) == ("c", "i1")
+
+
+async def test_old_tokens_are_readable_during_login() -> None:
+    auth, request = await logged_in_auth(10)
+    tokens_during_login: list[str] = []
+    get = request.get
+
+    def recording_get(*args: Any, **kwargs: Any) -> Any:
+        tokens_during_login.append(auth.id_token)
+        return get(*args, **kwargs)
+
+    request.get = recording_get  # type: ignore[method-assign]
+    await auth.authenticate()
+    assert tokens_during_login == ["i1"]
 
 
 async def test_refresh_raises_on_invalid_credentials() -> None:

@@ -345,9 +345,8 @@ def test_client_sets_short_keep_alive(
         lambda **kwargs: built.update(kwargs),
     )
     client = client_for(hon)
-    client._api = SimpleNamespace(auth=SimpleNamespace(id_token="id"))  # type: ignore[assignment]
     client._mobile_id = "mobile"
-    client._build_mqtt_client("token", 1)
+    client._build_mqtt_client("token", "id", 1)
     assert built["keep_alive_interval_sec"] == mqtt_module.KEEP_ALIVE_INTERVAL == 60
 
 
@@ -469,11 +468,11 @@ def renewal_client(
     client._loop = asyncio.get_running_loop()
     client._connection = client._subscribed = True
     client._api = SimpleNamespace(  # type: ignore[assignment]
-        auth=SimpleNamespace(authenticate=AsyncMock()),
+        auth=SimpleNamespace(authenticate=AsyncMock(), id_token="id"),
         load_aws_token=AsyncMock(return_value="aws"),
     )
 
-    def build(_token: str, generation: int) -> Mock:
+    def build(_token: str, _id_token: str, generation: int) -> Mock:
         # The new client reports its connection attempt from a CRT thread
         def start() -> None:
             callback = (
