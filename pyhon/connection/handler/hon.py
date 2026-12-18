@@ -57,8 +57,7 @@ class HonConnectionHandler(ConnectionHandler):
         return self
 
     async def _check_headers(self, headers: Dict[str, str]) -> Dict[str, str]:
-        if not (self.auth.cognito_token and self.auth.id_token):
-            await self.auth.authenticate()
+        await self.auth.ensure_authenticated()
         self._refresh_token = self.auth.refresh_token
         headers["cognito-token"] = self.auth.cognito_token
         headers["id-token"] = self.auth.id_token

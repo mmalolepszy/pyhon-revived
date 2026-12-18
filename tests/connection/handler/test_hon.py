@@ -41,6 +41,9 @@ class FakeAuth:
     async def authenticate(self) -> None:
         self.events.append("authenticate")
 
+    async def ensure_authenticated(self) -> None:
+        pass
+
 
 def make_handler(
     statuses: list[int], body: str = "{}", expires_soon: bool = False

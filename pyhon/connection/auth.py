@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import hashlib
 import json
@@ -45,6 +46,7 @@ class HonAuth:
         self._auth = HonAuthData()
         self._session_id = ""
         self._code_verifier = ""
+        self._lock = asyncio.Lock()
 
     @property
     def cognito_token(self) -> str:
@@ -147,7 +149,18 @@ class HonAuth:
                 return False
         return True
 
+    async def ensure_authenticated(self) -> None:
+        """Log in, unless a parallel request has already done it."""
+        async with self._lock:
+            if not (self.cognito_token and self.id_token):
+                await self._authenticate()
+
     async def authenticate(self) -> None:
+        """Log in with email and password, even with valid tokens."""
+        async with self._lock:
+            await self._authenticate()
+
+    async def _authenticate(self) -> None:
         """Authenticate against the hOn CIAM endpoint with email/password.
 
         Replaces the legacy Salesforce Aura / OAuth2 login that Haier retired
@@ -179,20 +192,21 @@ class HonAuth:
         only fall back to a full credentials-based ``authenticate()`` once the
         cached session has actually expired or none is cached yet.
         """
-        if refresh_token:
-            self._auth.refresh_token = refresh_token
-        if self._session_id and self._code_verifier:
+        async with self._lock:
+            if refresh_token:
+                self._auth.refresh_token = refresh_token
+            if self._session_id and self._code_verifier:
+                try:
+                    if await self._get_tokens(self._session_id, self._code_verifier):
+                        self._expires = datetime.utcnow()
+                        return True
+                except exceptions.HonAuthenticationError:
+                    pass
             try:
-                if await self._get_tokens(self._session_id, self._code_verifier):
-                    self._expires = datetime.utcnow()
-                    return True
+                await self._authenticate()
             except exceptions.HonAuthenticationError:
-                pass
-        try:
-            await self.authenticate()
-        except exceptions.HonAuthenticationError:
-            return False
-        return True
+                return False
+            return True
 
     def clear(self) -> None:
         self._session.cookie_jar.clear_domain(const.API_URL.rsplit("/", maxsplit=1)[-1])

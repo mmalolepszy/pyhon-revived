@@ -1,3 +1,4 @@
+import asyncio
 import json
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -104,3 +105,66 @@ async def test_network_errors_are_connection_errors(exception: Exception) -> Non
 async def test_invalid_json_body_is_generic_authentication_error() -> None:
     error = await login_error(FakeResponse(400, "not json"))
     assert not isinstance(error, (HonConnectionError, HonInvalidCredentialsError))
+
+
+class LoginRequest:
+    """Answers both login steps successfully, yielding to other tasks."""
+
+    def __init__(self) -> None:
+        self.called_urls: list[tuple[int, str]] = []
+        self.logins = 0
+        self.active = 0
+        self.max_active = 0
+
+    @asynccontextmanager
+    async def _answer(self, body: Any) -> AsyncGenerator[FakeResponse]:
+        self.active += 1
+        self.max_active = max(self.max_active, self.active)
+        try:
+            await asyncio.sleep(0)
+            yield FakeResponse(200, body)
+        finally:
+            self.active -= 1
+
+    def get(self, *_args: Any, **_kwargs: Any) -> Any:
+        self.logins += 1
+        return self._answer({"session_id": "session"})
+
+    def post(self, *_args: Any, **_kwargs: Any) -> Any:
+        return self._answer({"tokens": {"cognito_token": "c", "id_token": "i"}})
+
+
+def make_logged_out_auth() -> tuple[HonAuth, LoginRequest]:
+    auth = make_auth(FakeResponse(200, {}))
+    request = LoginRequest()
+    auth._request = request  # type: ignore[assignment]  # pylint: disable=protected-access
+    return auth, request
+
+
+async def test_parallel_requests_log_in_once() -> None:
+    auth, request = make_logged_out_auth()
+    async with asyncio.timeout(1):  # a deadlock fails instead of hanging
+        await asyncio.gather(*(auth.ensure_authenticated() for _ in range(3)))
+    assert request.logins == 1
+    assert auth.id_token == "i"
+
+
+async def test_logged_in_auth_does_not_log_in_again() -> None:
+    auth, request = make_logged_out_auth()
+    await auth.authenticate()
+    await auth.ensure_authenticated()
+    assert request.logins == 1
+
+
+async def test_login_and_refresh_do_not_overlap() -> None:
+    auth, request = make_logged_out_auth()
+    async with asyncio.timeout(1):  # a deadlock fails instead of hanging
+        await asyncio.gather(auth.authenticate(), auth.refresh(), auth.authenticate())
+    assert request.max_active == 1
+
+
+async def test_refresh_without_session_logs_in() -> None:
+    auth, request = make_logged_out_auth()
+    async with asyncio.timeout(1):  # a deadlock fails instead of hanging
+        assert await auth.refresh()
+    assert request.logins == 1
