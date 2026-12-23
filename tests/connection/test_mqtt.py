@@ -120,6 +120,38 @@ async def test_presence_reaches_every_zone_and_base(hon: FakeHon) -> None:
     assert hon.notified == 1
 
 
+async def test_ref_status_update_without_intelligence_mode_notifies(
+    tmp_path: Path,
+) -> None:
+    info = {
+        "applianceTypeName": "REF",
+        "applianceModelId": 1,
+        "nickName": "Fridge",
+        "macAddress": "aa-bb-cc-dd-ee-ff",
+        "zone": "0",
+        "topics": {"subscribe": [TOPIC]},
+    }
+    data = tmp_path / "ref_1"
+    data.mkdir()
+    (data / "appliance_data.json").write_text(json.dumps(info))
+    (data / "commands.json").write_text(json.dumps({}))
+    parameters = {"doorStatusZ1": "1", "door2StatusZ1": "1", "holidayMode": "0"}
+    attributes = {
+        "shadow": {"parameters": {k: {"parNewVal": v} for k, v in parameters.items()}}
+    }
+    (data / "attributes.json").write_text(json.dumps(attributes))
+    appliance = await HonAppliance(FakeAPI(tmp_path), dict(info), zone=0).create()
+    await appliance.load_attributes()
+    hon = FakeHon([appliance])
+    client = client_for(hon)
+    change = {"parName": "doorStatusZ1", "parOldVal": "1", "parNewVal": "0"}
+    handle(client, TOPIC, {"parameters": [change]})
+    assert value(appliance, "doorStatusZ1") == "0"
+    assert appliance.attributes["modeZ1"] == "no_mode"
+    assert appliance.attributes["modeZ2"] == "no_mode"
+    assert hon.notified == 1
+
+
 async def test_unknown_topic_is_ignored(hon: FakeHon) -> None:
     client = client_for(hon)
     change = {"parName": "tempSelZ2", "parOldVal": "8", "parNewVal": "10"}
