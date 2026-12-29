@@ -1,5 +1,6 @@
 from copy import copy
 from types import SimpleNamespace
+from typing import Any
 
 from pyhon.commands import HonCommand
 
@@ -79,3 +80,22 @@ def test_reset_clears_set_value() -> None:
     command.parameters["optionalEnum"].value = "2"
     command.reset()
     assert "optionalEnum" not in command.parameter_groups["parameters"]
+
+
+async def test_program_label_is_passed_to_the_api() -> None:
+    sent: dict[str, Any] = {}
+
+    async def send_command(*_args: Any, **kwargs: Any) -> bool:
+        sent.update(kwargs)
+        return True
+
+    appliance = SimpleNamespace(
+        zone=0,
+        api=SimpleNamespace(send_command=send_command),
+        sync_command_to_params=lambda *_: None,
+    )
+    command = HonCommand("startProgram", {}, appliance)  # type: ignore[arg-type]
+    command.program_label = "Cotone"
+
+    assert await command.send()
+    assert sent == {"program_label": "Cotone"}

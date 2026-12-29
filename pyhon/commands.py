@@ -35,6 +35,9 @@ class HonCommand:
         self._parameters: Dict[str, Parameter] = {}
         self._data: Dict[str, Any] = {}
         self._rules: List[HonRuleSet] = []
+        # Name of the program as the user reads it, in their language. The hOn
+        # app history shows it; without it the entry reads "undefined".
+        self.program_label: str = ""
         attributes.pop("description", "")
         attributes.pop("protocolType", "")
         self._load_parameters(attributes)
@@ -163,6 +166,8 @@ class HonCommand:
         if "prStr" in params:
             params["prStr"] = self._category_name.upper()
         self.appliance.sync_command_to_params(self.name, params)
+        # Only when set, so send_command overrides without it keep working
+        label = {"program_label": self.program_label} if self.program_label else {}
         try:
             result = await self.api.send_command(
                 self._appliance,
@@ -170,6 +175,7 @@ class HonCommand:
                 params,
                 ancillary_params,
                 self._category_name,
+                **label,
             )
             if not result:
                 _LOGGER.error(result)
