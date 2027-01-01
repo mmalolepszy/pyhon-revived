@@ -84,6 +84,17 @@ async with Hon(USER, PASSWORD) as hon:
             setting.value = setting.min + setting.step
 ```
 
+### Maintenance counters
+
+Washing machines and washer dryers let the user reset the drawer and filter
+cleaning counters, as the confirm buttons of the hOn app do. The drum cleaning
+counter takes a drum cleaning cycle instead.
+
+```python
+for counter in appliance.resettable_counters:  # e.g. "drawerCleaning"
+    await appliance.reset_maintenance_counter(counter)
+```
+
 ## Error codes
 The cloud reports appliance errors in the attribute `errors` as a hex bit field
 (`8000000000000` = bit 51, a zero value such as `00` = no error). The hOn app resolves it through the

@@ -227,6 +227,32 @@ class HonAPI:
         result: str = introspection.get("tokenSigned", "")
         return result
 
+    async def reset_maintenance_counter(
+        self, appliance: HonAppliance, counter: str
+    ) -> None:
+        """Reset a maintenance counter, as the confirm buttons of the hOn app do."""
+        kwargs: Dict[str, Any] = {}
+        if counter == "filterCleaning":
+            # The app resets the washers' filter through the notification service
+            url = f"{const.API_URL}/notification/v1/filter-cleaning/"
+            url += appliance.mac_address
+        else:
+            url = f"{const.API_URL}/commands/v1/resetCounter"
+            kwargs["json"] = {
+                "macAddress": appliance.mac_address,
+                "counterType": counter,
+            }
+        async with self._hon.post(url, **kwargs) as response:
+            if response.status == 429:
+                raise exceptions.HonRateLimitError(url)
+            payload = (await response.json()).get("payload")
+            refused = isinstance(payload, dict) and payload.get("success") is False
+            if response.status != 200 or payload is None or refused:
+                # Without the URL, which can contain the MAC address
+                raise exceptions.ApiError(
+                    f"{counter} not reset (HTTP {response.status})"
+                )
+
     async def send_command(
         self,
         appliance: HonAppliance,
@@ -363,6 +389,11 @@ class TestAPI(HonAPI):
 
     async def load_maintenance(self, appliance: HonAppliance) -> Dict[str, Any]:
         return self._load_json(appliance, "maintenance")
+
+    async def reset_maintenance_counter(
+        self, appliance: HonAppliance, counter: str
+    ) -> None:
+        _LOGGER.info("reset %s", counter)
 
     async def send_command(
         self,

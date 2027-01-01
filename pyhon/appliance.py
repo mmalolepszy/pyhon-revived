@@ -3,7 +3,17 @@ import importlib
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional, Dict, Any, TYPE_CHECKING, List, TypeVar, overload, Self
+from typing import (
+    Optional,
+    Dict,
+    Any,
+    TYPE_CHECKING,
+    List,
+    TypeVar,
+    overload,
+    Self,
+    Tuple,
+)
 
 from pyhon import diagnose, exceptions, log
 from pyhon.appliances.base import ApplianceBase
@@ -27,6 +37,12 @@ T = TypeVar("T")
 # pylint: disable=too-many-public-methods,too-many-instance-attributes
 class HonAppliance:
     _MINIMAL_UPDATE_INTERVAL = 5  # seconds
+    # Counters the hOn app lets the user reset by hand, per appliance type.
+    # The drum cleaning one is not among them: it takes a drum cleaning cycle.
+    _RESETTABLE_COUNTERS: Dict[str, Tuple[str, ...]] = {
+        "WM": ("drawerCleaning", "filterCleaning"),
+        "WD": ("drawerCleaning", "filterCleaning"),
+    }
 
     def __init__(
         self, api: Optional["HonAPI"], info: Dict[str, Any], zone: int = 0
@@ -190,6 +206,24 @@ class HonAppliance:
     def maintenance_read_at(self) -> Optional[datetime]:
         """When the maintenance data was read (UTC); remaining times count from it."""
         return self._maintenance_read_at
+
+    @property
+    def resettable_counters(self) -> List[str]:
+        """Maintenance counters of this appliance that can be reset by hand."""
+        counters = self._RESETTABLE_COUNTERS.get(self.appliance_type, ())
+        return [counter for counter in counters if counter in self._maintenance]
+
+    async def reset_maintenance_counter(self, counter: str) -> None:
+        """Reset a maintenance counter and read the counters again."""
+        if counter not in self.resettable_counters:
+            raise ValueError(f"{counter} can't be reset on this appliance")
+        await self.api.reset_maintenance_counter(self, counter)
+        # The counter is reset: failing to read it back is not a failed reset
+        try:
+            if maintenance := await self.api.load_maintenance(self):
+                self.update_maintenance(maintenance)
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            _LOGGER.warning("%s: maintenance data not read: %r", self.nick_name, error)
 
     @property
     def info(self) -> Dict[str, Any]:

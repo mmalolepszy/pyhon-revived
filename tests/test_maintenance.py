@@ -200,3 +200,55 @@ async def test_startup_rate_limit_leaves_no_maintenance(
     assert device.maintenance == {}
     assert device.statistics == {"mostUsedPrograms": []}
     assert "maintenance data not read" in caplog.text
+
+
+DRAWER = {"drawerCleaning": {"tot": 100, "count": 1, "remaining": 99}}
+NEW_DRAWER = {"drawerCleaning": {"tot": 100, "count": 0, "remaining": 100}}
+
+
+class ResetAPI(FakeAPI):  # pylint: disable=too-few-public-methods
+    def __init__(self, *answers: Any) -> None:
+        super().__init__(*answers)
+        self.resets: list[str] = []
+
+    async def reset_maintenance_counter(
+        self, _appliance: HonAppliance, counter: str
+    ) -> None:
+        self.resets.append(counter)
+
+
+def washer(api: ResetAPI, appliance_type: str = "WD") -> HonAppliance:
+    info = {"applianceTypeName": appliance_type, "macAddress": MAC, "nickName": "W"}
+    result = HonAppliance(api, info)  # type: ignore[arg-type]
+    result.update_maintenance(dict(DRAWER))
+    return result
+
+
+def test_only_known_counters_are_resettable() -> None:
+    assert washer(ResetAPI()).resettable_counters == ["drawerCleaning"]
+    assert washer(ResetAPI(), "DW").resettable_counters == []
+
+
+async def test_reset_reads_the_counters_again() -> None:
+    api = ResetAPI(NEW_DRAWER)
+    device = washer(api)
+    await device.reset_maintenance_counter("drawerCleaning")
+    assert api.resets == ["drawerCleaning"]
+    assert device.maintenance == NEW_DRAWER
+
+
+@pytest.mark.parametrize("answer", [exceptions.ApiError("down"), {}])
+async def test_reset_keeps_the_counters_when_not_read(answer: Any) -> None:
+    api = ResetAPI(answer)
+    device = washer(api)
+    await device.reset_maintenance_counter("drawerCleaning")
+    assert api.resets == ["drawerCleaning"]
+    assert device.maintenance == DRAWER
+
+
+@pytest.mark.parametrize("counter", ["drumCleaning", "filterCleaning"])
+async def test_reset_refuses_other_counters(counter: str) -> None:
+    api = ResetAPI()
+    with pytest.raises(ValueError):
+        await washer(api).reset_maintenance_counter(counter)
+    assert not api.resets
