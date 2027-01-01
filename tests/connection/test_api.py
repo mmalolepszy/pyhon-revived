@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -34,3 +35,43 @@ async def test_translation_keys_without_language() -> None:
         {"payload": {"language": None, "languageFallback": {"jsonPath": "en"}}}
     )
     assert await api.translation_keys("bg") == {}
+
+
+class RecordingHandler(FakeHandler):  # pylint: disable=too-few-public-methods
+    """Signed-in handler that keeps the body of the last request."""
+
+    def __init__(self) -> None:
+        super().__init__({"payload": {"resultCode": "0"}})
+        self.device = SimpleNamespace(get=lambda **_: {})
+        self.body: dict[str, Any] = {}
+
+    @asynccontextmanager
+    async def post(self, *_args: Any, **kwargs: Any) -> Any:
+        self.body = kwargs["json"]
+        yield AsyncMock(json=AsyncMock(return_value=self.result))
+
+
+@pytest.mark.parametrize(
+    "command,label,expected",
+    [
+        ("startProgram", "Cotone", "Cotone"),
+        ("startProgram", "", None),
+        ("settings", "Cotone", None),
+    ],
+)
+async def test_send_command_program_label(
+    command: str, label: str, expected: str | None
+) -> None:
+    api = HonAPI()
+    handler = RecordingHandler()
+    api._hon_handler = handler  # type: ignore[assignment]  # pylint: disable=protected-access
+    appliance = SimpleNamespace(mac_address="mac", options={}, appliance_type="WD")
+
+    assert await api.send_command(
+        appliance,  # type: ignore[arg-type]
+        command,
+        {},
+        {},
+        program_label=label,
+    )
+    assert handler.body["attributes"].get("prStr") == expected
