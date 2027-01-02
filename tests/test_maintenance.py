@@ -200,3 +200,75 @@ async def test_startup_rate_limit_leaves_no_maintenance(
     assert device.maintenance == {}
     assert device.statistics == {"mostUsedPrograms": []}
     assert "maintenance data not read" in caplog.text
+
+
+DRAWER = {"drawerCleaning": {"tot": 100, "count": 1, "remaining": 99, "percentage": 1}}
+NEW_DRAWER = {
+    "drawerCleaning": {"tot": 100, "count": 0, "remaining": 100, "percentage": 0}
+}
+
+
+class ResetAPI(FakeAPI):  # pylint: disable=too-few-public-methods
+    def __init__(self, error: Exception | None = None) -> None:
+        super().__init__()
+        self.error = error
+        self.resets: list[str] = []
+
+    async def reset_counter(self, _appliance: HonAppliance, counter: str) -> None:
+        if self.error:
+            raise self.error
+        self.resets.append(f"resetCounter {counter}")
+
+    async def reset_filter_cleaning(self, _appliance: HonAppliance) -> None:
+        self.resets.append("filter-cleaning")
+
+
+def washer(api: ResetAPI, appliance_type: str = "WD") -> HonAppliance:
+    info = {"applianceTypeName": appliance_type, "macAddress": MAC, "nickName": "W"}
+    result = HonAppliance(api, info)  # type: ignore[arg-type]
+    result.update_maintenance(DRAWER | FILTER)
+    return result
+
+
+def test_only_known_counters_are_resettable() -> None:
+    both = ["drawerCleaning", "filterCleaning"]
+    assert washer(ResetAPI()).resettable_counters == both
+    assert washer(ResetAPI(), "WM").resettable_counters == both
+    assert washer(ResetAPI(), "DW").resettable_counters == []
+
+
+@pytest.mark.parametrize(
+    "counter,request_sent,expected",
+    [
+        ("drawerCleaning", "resetCounter drawerCleaning", NEW_DRAWER | FILTER),
+        ("filterCleaning", "filter-cleaning", DRAWER | NEW_FILTER),
+    ],
+)
+async def test_reset_updates_the_counter_without_reading(
+    counter: str, request_sent: str, expected: dict[str, Any]
+) -> None:
+    api = ResetAPI()
+    device = washer(api)
+    read_at = device.maintenance_read_at
+    await device.reset_maintenance_counter(counter)
+    assert api.resets == [request_sent]
+    assert api.calls == 0
+    assert device.maintenance == expected
+    assert device.statistics[counter] == expected[counter]
+    assert device.maintenance_read_at == read_at
+
+
+async def test_failed_reset_keeps_the_counter() -> None:
+    device = washer(ResetAPI(exceptions.ApiError("down")))
+    with pytest.raises(exceptions.ApiError):
+        await device.reset_maintenance_counter("drawerCleaning")
+    assert device.maintenance == DRAWER | FILTER
+
+
+@pytest.mark.parametrize("appliance_type", ["WD", "DW"])
+async def test_reset_refuses_other_counters(appliance_type: str) -> None:
+    api = ResetAPI()
+    counter = "drumCleaning" if appliance_type == "WD" else "filterCleaning"
+    with pytest.raises(ValueError):
+        await washer(api, appliance_type).reset_maintenance_counter(counter)
+    assert not api.resets

@@ -3,7 +3,19 @@ import importlib
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional, Dict, Any, TYPE_CHECKING, List, TypeVar, overload, Self
+from typing import (
+    Optional,
+    Dict,
+    Any,
+    TYPE_CHECKING,
+    List,
+    TypeVar,
+    overload,
+    Self,
+    Tuple,
+    Callable,
+    Awaitable,
+)
 
 from pyhon import diagnose, exceptions, log
 from pyhon.appliances.base import ApplianceBase
@@ -23,10 +35,34 @@ _LOGGER = log.get_logger(__name__)
 
 T = TypeVar("T")
 
+# Sends the request which resets a maintenance counter
+CounterReset = Callable[["HonAPI", "HonAppliance", str], Awaitable[None]]
+
+
+def _reset_counter(
+    api: "HonAPI", appliance: "HonAppliance", counter: str
+) -> Awaitable[None]:
+    return api.reset_counter(appliance, counter)
+
+
+def _reset_filter_cleaning(
+    api: "HonAPI", appliance: "HonAppliance", _counter: str
+) -> Awaitable[None]:
+    return api.reset_filter_cleaning(appliance)
+
 
 # pylint: disable=too-many-public-methods,too-many-instance-attributes
 class HonAppliance:
     _MINIMAL_UPDATE_INTERVAL = 5  # seconds
+    # Counters the hOn app lets the user reset by hand, and how: the request
+    # depends on the appliance type, not only on the counter.
+    # The drum cleaning one is not among them: it takes a drum cleaning cycle.
+    _COUNTER_RESETS: Dict[Tuple[str, str], CounterReset] = {
+        ("WM", "drawerCleaning"): _reset_counter,
+        ("WM", "filterCleaning"): _reset_filter_cleaning,
+        ("WD", "drawerCleaning"): _reset_counter,
+        ("WD", "filterCleaning"): _reset_filter_cleaning,
+    }
 
     def __init__(
         self, api: Optional["HonAPI"], info: Dict[str, Any], zone: int = 0
@@ -190,6 +226,29 @@ class HonAppliance:
     def maintenance_read_at(self) -> Optional[datetime]:
         """When the maintenance data was read (UTC); remaining times count from it."""
         return self._maintenance_read_at
+
+    @property
+    def resettable_counters(self) -> List[str]:
+        """Maintenance counters of this appliance which can be reset."""
+        return [
+            counter
+            for appliance_type, counter in self._COUNTER_RESETS
+            if appliance_type == self.appliance_type and counter in self._maintenance
+        ]
+
+    async def reset_maintenance_counter(self, counter: str) -> None:
+        """Reset a maintenance counter, as the confirm buttons of the hOn app do."""
+        if counter not in self.resettable_counters:
+            raise ValueError(f"{counter} can't be reset on this appliance")
+        await self._COUNTER_RESETS[self.appliance_type, counter](
+            self.api, self, counter
+        )
+        # The result is known, the next regular read confirms it
+        values = self._maintenance[counter]
+        values = values | {"count": 0, "percentage": 0, "remaining": values["tot"]}
+        # Not update_maintenance: the other counters still count from the last read
+        self._maintenance = self._maintenance | {counter: values}
+        self._statistics |= {counter: values}
 
     @property
     def info(self) -> Dict[str, Any]:

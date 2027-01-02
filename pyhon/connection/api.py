@@ -227,6 +227,34 @@ class HonAPI:
         result: str = introspection.get("tokenSigned", "")
         return result
 
+    async def reset_counter(self, appliance: HonAppliance, counter: str) -> None:
+        """Reset a counter with resetCounter, the request several counters share."""
+        url = f"{const.API_URL}/commands/v1/resetCounter"
+        data = {"macAddress": appliance.mac_address, "counterType": counter}
+        async with self._hon.post(url, json=data) as response:
+            if response.status == 429:
+                raise exceptions.HonRateLimitError(url)
+            payload = (await response.json()).get("payload")
+            if response.status != 200 or not payload:
+                raise exceptions.ApiError(
+                    f"{counter} not reset (HTTP {response.status})"
+                )
+
+    async def reset_filter_cleaning(self, appliance: HonAppliance) -> None:
+        """Reset the washers' filter counter, through the notification service."""
+        url = f"{const.API_URL}/notification/v1/filter-cleaning/"
+        url += appliance.mac_address
+        async with self._hon.post(url) as response:
+            if response.status == 429:
+                raise exceptions.HonRateLimitError(url)
+            payload = (await response.json()).get("payload")
+            success = isinstance(payload, dict) and payload.get("success") is True
+            if response.status != 200 or not success:
+                # Without the URL, which contains the MAC address
+                raise exceptions.ApiError(
+                    f"filterCleaning not reset (HTTP {response.status})"
+                )
+
     async def send_command(
         self,
         appliance: HonAppliance,
@@ -363,6 +391,12 @@ class TestAPI(HonAPI):
 
     async def load_maintenance(self, appliance: HonAppliance) -> Dict[str, Any]:
         return self._load_json(appliance, "maintenance")
+
+    async def reset_counter(self, appliance: HonAppliance, counter: str) -> None:
+        _LOGGER.info("reset %s", counter)
+
+    async def reset_filter_cleaning(self, appliance: HonAppliance) -> None:
+        _LOGGER.info("reset filterCleaning")
 
     async def send_command(
         self,

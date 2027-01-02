@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from pyhon import exceptions
 from pyhon.connection.api import HonAPI
 
 
@@ -75,3 +76,77 @@ async def test_send_command_program_label(
         program_label=label,
     )
     assert handler.body["attributes"].get("prStr") == expected
+
+
+class ResetHandler(FakeHandler):  # pylint: disable=too-few-public-methods
+    """Signed-in handler that keeps the last request and answers with status."""
+
+    def __init__(self, result: Any, status: int = 200) -> None:
+        super().__init__(result)
+        self.status = status
+        self.request: tuple[str, dict[str, Any]] = ("", {})
+
+    @asynccontextmanager
+    async def post(self, *args: Any, **kwargs: Any) -> Any:
+        self.request = (args[0], kwargs)
+        yield AsyncMock(json=AsyncMock(return_value=self.result), status=self.status)
+
+
+def signed_in_api(handler: ResetHandler) -> HonAPI:
+    api = HonAPI()
+    api._hon_handler = handler  # type: ignore[assignment]  # pylint: disable=protected-access
+    return api
+
+
+APPLIANCE: Any = SimpleNamespace(mac_address="mac")
+
+
+async def test_reset_counter() -> None:
+    handler = ResetHandler({"payload": [{"Attributes": {"cycles": 0}}]})
+    await signed_in_api(handler).reset_counter(APPLIANCE, "drawerCleaning")
+    url, kwargs = handler.request
+    assert url.endswith("/commands/v1/resetCounter")
+    assert kwargs == {"json": {"macAddress": "mac", "counterType": "drawerCleaning"}}
+
+
+async def test_reset_filter_cleaning() -> None:
+    handler = ResetHandler({"payload": {"success": True}})
+    await signed_in_api(handler).reset_filter_cleaning(APPLIANCE)
+    url, kwargs = handler.request
+    assert url.endswith("/notification/v1/filter-cleaning/mac")
+    assert not kwargs
+
+
+@pytest.mark.parametrize(
+    "result,status,error",
+    [
+        ({"payload": []}, 200, exceptions.ApiError),
+        ({}, 200, exceptions.ApiError),
+        ({"payload": [{}]}, 500, exceptions.ApiError),
+        ({}, 429, exceptions.HonRateLimitError),
+    ],
+)
+async def test_reset_counter_refused(
+    result: dict[str, Any], status: int, error: type[Exception]
+) -> None:
+    api = signed_in_api(ResetHandler(result, status))
+    with pytest.raises(error):
+        await api.reset_counter(APPLIANCE, "drawerCleaning")
+
+
+@pytest.mark.parametrize(
+    "result,status,error",
+    [
+        ({"payload": {"success": False}}, 200, exceptions.ApiError),
+        ({"payload": {}}, 200, exceptions.ApiError),
+        ({}, 200, exceptions.ApiError),
+        ({"payload": {"success": True}}, 500, exceptions.ApiError),
+        ({}, 429, exceptions.HonRateLimitError),
+    ],
+)
+async def test_reset_filter_cleaning_refused(
+    result: dict[str, Any], status: int, error: type[Exception]
+) -> None:
+    api = signed_in_api(ResetHandler(result, status))
+    with pytest.raises(error):
+        await api.reset_filter_cleaning(APPLIANCE)
